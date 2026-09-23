@@ -267,7 +267,8 @@ class Simulator(RBC):
         self._sensor_manager.reset(envs_idx=envs_idx)
 
     def data(self, kinds: frozenset[DataKind]) -> Iterator[DataItem]:
-        """Yield every item of the given kinds the active solvers hold, each under the class name of its solver."""
+        """Yield every item of the given kinds the active solvers and the sensor arrays hold, each under the class name
+        of its solver or sensor type."""
         if isinstance(self._coupler, IPCCoupler):
             gs.raise_exception(
                 "A scene coupled by IPC cannot be checkpointed yet: the IPC world holds state of its own."
@@ -277,6 +278,7 @@ class Simulator(RBC):
             for name, value, kind in solver.data:
                 if kind in kinds:
                     yield DataItem(f"{prefix}.{name}", value, kind)
+        yield from self._sensor_manager.data(kinds)
 
     def __getstate__(self) -> SimulatorCheckpoint:
         """Return a SimulatorCheckpoint of the simulation, for '__setstate__' to restore."""
@@ -287,6 +289,7 @@ class Simulator(RBC):
         return SimulatorCheckpoint(
             steps=self._steps.clone(),
             solvers={type(solver).__name__: solver.__getstate__() for solver in self._active_solvers},
+            sensors=self._sensor_manager.__getstate__(),
         )
 
     def __setstate__(self, state: SimulatorCheckpoint) -> None:
@@ -294,15 +297,17 @@ class Simulator(RBC):
 
         Everything around the state restarts as under a reset.
 
-        The clock of each environment comes back as recorded, since simulated time is state. The tape cursor, the
-        gradients, the coupler and the sensors are restarted (see 'reset'): they describe the run that led here.
+        The clock of each environment comes back as recorded, since simulated time is state, and so do the sensors,
+        whose caches, rings and frames the record holds. The tape cursor, the gradients and the coupler are restarted
+        (see 'reset'): they describe the run that led here.
         """
-        # The record was checked against every solver by the scene (see 'Scene.__setstate__'). The restart precedes the
-        # state, whose gradients it would zero otherwise.
+        # The record was checked against every solver and sensor type by the scene (see 'Scene.__setstate__'). The
+        # restart precedes the state, whose gradients it would zero and whose sensor caches it would clear otherwise.
         self._restart()
         for solver in self._active_solvers:
             solver.__setstate__(state.solvers[type(solver).__name__])
         self._steps[:] = torch.as_tensor(state.steps, device=gs.device)
+        self._sensor_manager.__setstate__(state.sensors)
         # Flush the zero-copy writes of fill_data on Metal.
         if gs.use_zerocopy and gs.backend == gs.metal:
             torch.mps.synchronize()

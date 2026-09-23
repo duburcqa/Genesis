@@ -1,14 +1,17 @@
 import importlib
 import pkgutil
 import sys
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, ForwardRef, get_args, get_origin
 
 import torch
 
 import genesis as gs
+from genesis.engine.states import SolverCheckpoint
 from genesis.options.sensors import types as _sensor_types_namespace
 from genesis.options.sensors.options import SensorOptions
-from genesis.utils.misc import indices_to_mask
+from genesis.utils.array_class import CHECKPOINT_KINDS, DataItem, DataKind
+from genesis.utils.misc import indices_to_mask, qd_to_torch
 
 from .base_sensor import Sensor, SensorArray, SharedSensorContext
 
@@ -22,7 +25,8 @@ class SensorManager:
 
     `create_sensor` resolves the sensor class of the options, constructs the array of that type on its first sensor and
     hands the array the new handle. `get_context` constructs a shared context on its first request; the contexts are
-    refreshed before the arrays at every step, so an array reads them current.
+    refreshed before the arrays at every step, so an array reads them current. The checkpoints of the scene carry the
+    arrays under the name of their sensor class (see `data`).
     """
 
     # Maps sensor options class -> sensor class for runtime dispatch.
@@ -149,11 +153,46 @@ class SensorManager:
         # Each shared context is refreshed once per step, before the arrays read it
         for context in self._shared_contexts.values():
             context.update()
+        # The torch writes of the setters and of the previous step stay on the torch stream on Metal, and the kernels
+        # of this step read them (see qd_to_torch)
+        if gs.backend == gs.metal:
+            torch.mps.synchronize()
         fps_tracker = self._sim.fps_tracker
         for array in self._arrays.values():
             fps_tracker.start_phase(f"sensors/{type(array.sensors[0]).__name__}")
             array.step()
         fps_tracker.stop_phase()
+
+    def data(self, kinds: frozenset[DataKind]) -> Iterator[DataItem]:
+        """Yield every item of the given kinds the arrays hold, each under the class name of its sensor type."""
+        for sensor_cls, array in self._arrays.items():
+            for name, value, kind in array.data:
+                if kind in kinds:
+                    yield DataItem(f"{sensor_cls.__name__}.{name}", value, kind)
+
+    def __getstate__(self) -> dict[str, SolverCheckpoint]:
+        """Return a SolverCheckpoint per sensor type under its class name, for '__setstate__' to restore.
+
+        The arrays are copied on the device as torch tensors (see 'Solver.__getstate__').
+        """
+        records = {}
+        for sensor_cls, array in self._arrays.items():
+            arrays = {}
+            for name, value, kind in array.data:
+                if kind in CHECKPOINT_KINDS:
+                    arrays[name] = qd_to_torch(value, copy=True)
+            records[sensor_cls.__name__] = SolverCheckpoint(arrays=arrays, configs={}, kinds=CHECKPOINT_KINDS)
+        return records
+
+    def __setstate__(self, records: dict[str, SolverCheckpoint]) -> None:
+        """Write back the arrays of every sensor type from its record (see 'Scene.__setstate__' for the checks)."""
+        for sensor_cls, array in self._arrays.items():
+            array.__setstate__(records[sensor_cls.__name__])
+
+    @property
+    def arrays(self) -> dict[str, SensorArray]:
+        """The array of each sensor type of the scene, under the class name of the type."""
+        return {sensor_cls.__name__: array for sensor_cls, array in self._arrays.items()}
 
     def draw_debug(self, context: "RasterizerContext"):
         for array in self._arrays.values():

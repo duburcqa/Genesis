@@ -11,13 +11,14 @@ from genesis.utils.array_class import DataKind
 
 @dataclasses.dataclass
 class SolverCheckpoint:
-    """The arrays of one solver of the given kinds (see 'DataKind'), for 'Solver.__setstate__' to write back.
+    """The arrays of one solver or sensor type of the given kinds (see 'DataKind'), for its '__setstate__' to write
+    back.
 
     A checkpoint '__getstate__' reads holds every kind a step reads from one step to the next (see 'CHECKPOINT_KINDS'),
     so stepping on from it lands where the original went. A trajectory frame may hold the state alone, and writing it
-    back recomputes what it leaves out. Each array stands under the name 'Solver.data' gives it, copied where it lives:
-    on the device as a torch tensor when zero-copy views exist, as a numpy array otherwise. The static configs come
-    along as provenance and are never written back.
+    back recomputes what it leaves out. Each array stands under the name 'Solver.data' or 'SensorArray.data' gives it,
+    copied where it lives: on the device as a torch tensor when zero-copy views exist, as a numpy array otherwise. The
+    static configs come along as provenance and are never written back.
     """
 
     arrays: dict[str, np.ndarray | torch.Tensor]
@@ -57,12 +58,13 @@ class FrameField(NamedTuple):
 class SimulatorCheckpoint:
     """The state a simulation stands in.
 
-    How many steps each environment has run, and what every active solver reads from one step to the next, under the
-    name of its class.
+    How many steps each environment has run, what every active solver reads from one step to the next, under the name
+    of its class, and what every sensor type holds, under the name of its sensor class.
     """
 
     steps: np.ndarray | torch.Tensor
     solvers: dict[str, SolverCheckpoint]
+    sensors: dict[str, SolverCheckpoint]
 
 
 class SimState(RBC):

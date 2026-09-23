@@ -1,15 +1,19 @@
-from typing import TYPE_CHECKING, NamedTuple
+import dataclasses
+from collections.abc import Iterator
+from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 import numpy as np
-import quadrants as qd
 import torch
+
+import quadrants as qd
 
 import genesis as gs
 import genesis.utils.array_class as array_class
 import genesis.utils.geom as gu
 from genesis.options.sensors import IMU as IMUOptions
 from genesis.options.sensors import CrossCouplingAxisType
-from genesis.utils.misc import indices_to_mask, tensor_to_array
+from genesis.utils.array_class import V, DataItem, DataKind
+from genesis.utils.misc import indices_to_mask, qd_to_torch, tensor_to_array
 
 from .base_sensor import LinkAttachedSensorMixin, RigidSensorArrayMixin, SimpleSensor, SimpleSensorArray
 
@@ -18,28 +22,38 @@ if TYPE_CHECKING:
     from genesis.vis.rasterizer_context import RasterizerContext
 
 
+@dataclasses.dataclass(eq=True, kw_only=False, frozen=True)
+class IMUInfo:
+    """The magnetic field each IMU measures, and the alignment of its accelerometer, gyroscope and magnetometer
+    triplets from their cross-axis coupling, laid along the sensor axis in the order of the measured triplets."""
+
+    kind: ClassVar[DataKind] = DataKind.INFO
+
+    magnetic_field: qd.Tensor
+    alignment_rot_matrix: qd.Tensor
+
+
+def get_imu_info(_B, n_sensors):
+    return IMUInfo(
+        magnetic_field=V(dtype=gs.qd_vec3, shape=(_B, n_sensors)),
+        alignment_rot_matrix=V(dtype=gs.qd_mat3, shape=(_B, 3 * n_sensors)),
+    )
+
+
 @qd.kernel(fastcache=True)
 def _kernel_update_imu_raw_data(
-    links_idx: qd.types.ndarray(),
-    offsets_pos: qd.types.ndarray(),
-    offsets_quat: qd.types.ndarray(),
-    magnetic_field_vector: qd.types.ndarray(),
-    raw_data: qd.types.ndarray(),
+    raw_data: qd.Tensor,
     dyn_state: array_class.DynState,
     rigid_info: array_class.RigidInfo,
+    links_info: array_class.SensorsLinksInfo,
+    imu_info: IMUInfo,
 ):
     """Compute the raw (linear acceleration, angular velocity, magnetic field) triplet of every IMU in its own frame."""
-    for i_s, i_b in qd.ndrange(links_idx.shape[0], raw_data.shape[0]):
-        i_l = links_idx[i_s]
-
-        offset_pos = qd.Vector.zero(gs.qd_float, 3)
-        mag = qd.Vector.zero(gs.qd_float, 3)
-        for j in qd.static(range(3)):
-            offset_pos[j] = offsets_pos[i_b, i_s, j]
-            mag[j] = magnetic_field_vector[i_b, i_s, j]
-        offset_quat = qd.Vector.zero(gs.qd_float, 4)
-        for j in qd.static(range(4)):
-            offset_quat[j] = offsets_quat[i_b, i_s, j]
+    for i_s, i_b in qd.ndrange(links_info.links_idx.shape[0], raw_data.shape[0]):
+        i_l = links_info.links_idx[i_s]
+        offset_pos = links_info.offsets_pos[i_b, i_s]
+        offset_quat = links_info.offsets_quat[i_b, i_s]
+        mag = imu_info.magnetic_field[i_b, i_s]
 
         # Spatial velocity and acceleration are expressed at the root of the kinematic tree, hence the transport to the
         # link origin before converting the spatial acceleration to the classical one.
@@ -134,15 +148,21 @@ class IMUSensorArray(RigidSensorArrayMixin, SimpleSensorArray[IMUOptions, IMURet
                 for sensor in self._sensors
             ]
         ).reshape(-1, 3, 3)
-        self.alignment_rot_matrix = torch.stack([alignment_rot_matrix] * self._sim._B)
         magnetic_fields = [
             (0.0, 0.0, 0.5) if sensor.options.magnetic_field is None else sensor.options.magnetic_field
             for sensor in self._sensors
         ]
-        # Per sensor, the magnetic field it measures
-        magnetic_field_vector = torch.as_tensor(magnetic_fields, dtype=gs.tc_float, device=gs.device)
-        self.magnetic_field_vector = torch.stack([magnetic_field_vector] * self._sim._B)
+        self.imu_info = get_imu_info(self._sim._B, self.n_sensors)
+        self.alignment_rot_matrix = qd_to_torch(self.imu_info.alignment_rot_matrix, copy=False)
+        self.alignment_rot_matrix[:] = alignment_rot_matrix
+        self.magnetic_field_vector = qd_to_torch(self.imu_info.magnetic_field, copy=False)
+        self.magnetic_field_vector[:] = torch.tensor(magnetic_fields, dtype=gs.tc_float, device=gs.device)
         self._debug_objects: list[list["Mesh"]] = [[] for _ in self._sensors]
+
+    @property
+    def data(self) -> Iterator[DataItem]:
+        yield from super().data
+        yield from array_class.iter_data(self.imu_info, "imu_info")
 
     def set_cross_axis_coupling(
         self, i_s: int, i_triplet: int, cross_axis_coupling: CrossCouplingAxisType, envs_idx=None
@@ -155,18 +175,16 @@ class IMUSensorArray(RigidSensorArrayMixin, SimpleSensorArray[IMUOptions, IMURet
     def _get_return_format(self, options: IMUOptions) -> tuple[tuple[int, ...], ...]:
         return ((3,), (3,), (3,))
 
-    def _get_cache_dtype(self) -> torch.dtype:
-        return gs.tc_float
+    def _get_cache_dtype(self):
+        return gs.qd_float
 
-    def _update_raw_data(self, raw_data: torch.Tensor):
+    def _update_raw_data(self):
         _kernel_update_imu_raw_data(
-            self.links_idx,
-            self.offsets_pos,
-            self.offsets_quat,
-            self.magnetic_field_vector,
-            raw_data,
+            self.sensors_state.ground_truth_cache,
             self.solver.dyn_state,
             self.solver.rigid_info,
+            self.links_info,
+            self.imu_info,
         )
 
     def _apply_transform(self, data: torch.Tensor, timeline, *, is_measured: bool):

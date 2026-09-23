@@ -5,43 +5,26 @@ import genesis as gs
 
 class TensorRingBuffer:
     """
-    A helper class for storing a buffer of `torch.Tensor`s without allocating new tensors.
+    A ring of tensors over a preallocated buffer, its first dimension the slots.
 
     Parameters
     ----------
-    N : int
-        The number of tensors to store.
-    shape : tuple[int, ...]
-        The shape of the tensors to store.
-    dtype : torch.dtype
-        The dtype of the tensors to store.
-    buffer : torch.Tensor | None, optional
-        The buffer tensor where all the data is stored. If not provided, a new tensor is allocated.
+    buffer : torch.Tensor
+        The buffer holding every slot, shaped ``(N, *shape)``.
     idx : torch.Tensor, optional
-        The index reference to the most recently updated position in the ring buffer as a mutable 0D torch.Tensor of
-        integer dtype. If not provided, it is initialized to -1.
+        The slot of the most recent tensor, as a mutable 0D integer tensor on the host. Two rings sharing it rotate
+        together. A fresh one starts at -1.
     """
 
-    def __init__(
-        self,
-        N: int,
-        shape: tuple[int, ...],
-        dtype=torch.float32,
-        buffer: torch.Tensor | None = None,
-        idx: torch.Tensor | None = None,
-    ):
-        if buffer is None:
-            self.buffer = torch.empty((N, *shape), dtype=dtype, device=gs.device)
-        else:
-            assert buffer.shape == (N, *shape)
-            self.buffer = buffer
-        self.N = N
+    def __init__(self, buffer: torch.Tensor, idx: torch.Tensor | None = None):
+        self.buffer = buffer
+        self.N = buffer.shape[0]
         if idx is None:
             # Host memory is critical for performance and must be preserved: this index only ever selects a slot, and
             # reading a device-resident one back on the host would block on the device queue at every access
-            self._idx = torch.tensor(-1, dtype=gs.tc_int, device="cpu")
-        else:  # torch.Tensor
-            self._idx = idx
+            self.idx = torch.tensor(-1, dtype=gs.tc_int, device="cpu")
+        else:
+            self.idx = idx
 
     def at(
         self,
@@ -73,7 +56,7 @@ class TensorRingBuffer:
         """
         # 'idx' is free to be a device tensor: a 0-dim host tensor is a valid scalar operand of a device tensor, so the
         # result follows the device of 'idx' and the selection below stays where the buffer lives
-        rel_idx = (self._idx - idx) % self.N
+        rel_idx = (self.idx - idx) % self.N
         if per_row:
             sub = self.buffer[(slice(None), slice(None), *others_idx)] if others_idx else self.buffer
             idx_expanded = rel_idx.view(1, -1, *([1] * (sub.ndim - 2))).expand(1, *sub.shape[1:])
@@ -88,17 +71,6 @@ class TensorRingBuffer:
             gs.raise_exception("Allocating memory is necessary but 'copy=False'.")
         return tensor
 
-    def get(self, idx: int) -> torch.Tensor:
-        """
-        Get a clone of the tensor at the given index.
-
-        Parameters
-        ----------
-        idx : int
-            Index of the element to get from most recent to least recent (that has not been discarded yet).
-        """
-        return self.buffer[idx].clone()
-
     def set(self, tensor: torch.Tensor):
         """
         Set the current position of the ring buffer.
@@ -108,51 +80,8 @@ class TensorRingBuffer:
         tensor : torch.Tensor
             The tensor to copy into the ring buffer.
         """
-        self.buffer[self._idx] = tensor
+        self.buffer[self.idx] = tensor
 
     def rotate(self):
-        """
-        , and advance the index pointer
-        """
-        self._idx[()] = (self._idx + 1) % self.N
-
-    def clone(self) -> "TensorRingBuffer":
-        return TensorRingBuffer(
-            self.N,
-            self.buffer.shape[1:],
-            dtype=self.buffer.dtype,
-            buffer=self.buffer.clone(),
-            idx=self._idx.clone(),
-        )
-
-    def __getitem__(self, key: int | slice | tuple) -> "TensorRingBuffer":
-        """
-        Enable slicing of the tensor ring buffer.
-
-        Parameters
-        ----------
-        key : int | slice | tuple
-            Slice object (e.g., 3:6) or integer index or tuple of indices
-
-        Returns
-        -------
-        TensorRingBuffer
-            A new ring buffer containing a view of the sliced data
-        """
-        if isinstance(key, int):
-            sliced_buffer = self.buffer[:, key : key + 1]
-        elif isinstance(key, slice):
-            sliced_buffer = self.buffer[:, key]
-        elif isinstance(key, tuple):
-            indexes = (slice(None),) + key
-            sliced_buffer = self.buffer[indexes]
-        else:
-            raise TypeError(f"Unsupported key type: {type(key)}")
-
-        return TensorRingBuffer(
-            self.N,
-            sliced_buffer.shape[1:],
-            dtype=sliced_buffer.dtype,
-            buffer=sliced_buffer,
-            idx=self._idx,
-        )
+        """Advance the index to the next slot, wrapping around the ring."""
+        self.idx[()] = (self.idx + 1) % self.N

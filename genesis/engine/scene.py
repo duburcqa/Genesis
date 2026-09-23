@@ -1771,9 +1771,9 @@ class Scene(RBC):
 
         The scene must be built from the description the state was read from, with the same environment layout, since
         the arrays written back are the ones that build allocates. A state from another layout is rejected, and a state
-        from another build by the names of the arrays that differ. Everything around the state restarts as under
-        'reset': the gradient tape, the sensors and the recorders forget the run that led here, and the visualizer
-        redraws.
+        from another build by the names of the arrays that differ. The sensors come back as recorded, caches and frames
+        included. Everything around the state restarts as under 'reset': the gradient tape and the recorders forget
+        the run that led here, and the visualizer redraws.
 
         Parameters
         ----------
@@ -1796,6 +1796,14 @@ class Scene(RBC):
         for name, solver in solvers.items():
             record = state.sim.solvers[name]
             check_data((item for item in solver.data if item.kind in record.kinds), record.arrays)
+        arrays = self._sim._sensor_manager.arrays
+        if set(state.sim.sensors) != set(arrays):
+            gs.raise_exception(
+                f"The checkpoint holds the sensors {sorted(state.sim.sensors)} where this scene has {sorted(arrays)}."
+            )
+        for name, array in arrays.items():
+            record = state.sim.sensors[name]
+            check_data((item for item in array.data if item.kind in record.kinds), record.arrays)
         # The recorders finish the run first (see 'reset'), and the restart follows the state, so the visualizer draws
         # the state put back.
         self._recorder_manager.record(self._sim.cur_step_global)

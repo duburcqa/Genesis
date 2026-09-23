@@ -123,17 +123,17 @@ class DataItem(NamedTuple):
 def iter_data(struct, name: str, kind: DataKind | None = None) -> Iterator[DataItem]:
     """Yield a DataItem for every array in a struct of arrays, named by 'name' plus field names joined with dots.
 
-    Structs are the frozen dataclasses and named tuples of this module, nested to any depth. The class attribute
-    'kind' gives the default kind of a struct's fields, and 'of_kind' on a field overrides it. An override on a
-    struct-valued field applies to every array of that struct. An array carrying gradients yields them as one more item
-    of its kind, named 'grad'. A static config yields one item of kind CONFIG, and anything else raises and names the
-    offending slot.
+    Structs are frozen dataclasses and named tuples of arrays, as this module defines them, nested to any depth. An
+    array is a quadrants tensor or a torch tensor. The class attribute 'kind' gives the default kind of a struct's
+    fields, and 'of_kind' on a field overrides it. An override on a struct-valued field applies to every array of that
+    struct. A quadrants tensor carrying gradients yields them as one more item of its kind, named 'grad'. A static
+    config yields one item of kind CONFIG, and anything else raises and names the offending slot.
     """
-    if isinstance(struct, (qd.Tensor, qd.Field, qd.Ndarray)):
+    if isinstance(struct, (qd.Tensor, qd.Field, qd.Ndarray, torch.Tensor)):
         if kind is None:
             gs.raise_exception(f"'{name}' holds an array that no struct or annotation gives a kind.")
         yield DataItem(name, struct, kind)
-        if struct.has_grad():
+        if isinstance(struct, (qd.Tensor, qd.Field, qd.Ndarray)) and struct.has_grad():
             yield DataItem(f"{name}.grad", struct.grad, kind)
     elif isinstance(type(struct), AutoInitMeta):
         yield DataItem(name, struct, DataKind.CONFIG)
@@ -146,7 +146,11 @@ def iter_data(struct, name: str, kind: DataKind | None = None) -> Iterator[DataI
         else:
             members = [(member, value, None) for member, value in zip(struct._fields, struct)]
         for member, value, stated_kind in members:
-            if stated_kind is None and kind is None and isinstance(value, (qd.Tensor, qd.Field, qd.Ndarray)):
+            if (
+                stated_kind is None
+                and kind is None
+                and isinstance(value, (qd.Tensor, qd.Field, qd.Ndarray, torch.Tensor))
+            ):
                 stated_kind = type(struct).kind
             yield from iter_data(value, f"{name}.{member}", kind if stated_kind is None else stated_kind)
     else:
@@ -168,7 +172,12 @@ def check_data(items: Iterable[DataItem], values: Mapping[str, np.ndarray | torc
     writes = []
     for name, array, _ in items:
         value = values[name]
-        element_shape = array.element_shape if isinstance(array, (qd.VectorTensor, qd.MatrixTensor)) else ()
+        if isinstance(array, torch.Tensor):
+            element_shape = ()
+            is_array_real = array.dtype.is_floating_point
+        else:
+            element_shape = array.element_shape if isinstance(array, (qd.VectorTensor, qd.MatrixTensor)) else ()
+            is_array_real = array.dtype in qd.types.primitive_types.real_types
         if tuple(array.shape) == () or tuple(value.shape) == element_shape:
             continue
         shape = (*array.shape, *element_shape)
@@ -178,7 +187,7 @@ def check_data(items: Iterable[DataItem], values: Mapping[str, np.ndarray | torc
             is_real = value.dtype.is_floating_point
         else:
             is_real = np.issubdtype(value.dtype, np.floating)
-        if is_real != (array.dtype in qd.types.primitive_types.real_types):
+        if is_real != is_array_real:
             gs.raise_exception(f"'{name}' holds {array.dtype} values here where {value.dtype} ones were recorded.")
         writes.append((array, value))
     return writes
@@ -188,11 +197,14 @@ def fill_data(items: Iterable[DataItem], values: Mapping[str, np.ndarray | torch
     """Write into each array the value recorded under its name, once every value passed 'check_data', so a record
     from another build leaves the scene as it was.
 
-    Where zero-copy views exist the values go through them, so a device-resident record stays on the device. On Metal
-    these writes stay on the torch stream, so the caller must call 'torch.mps.synchronize' once before the next kernel.
+    A torch array takes the value in place. Where zero-copy views exist the values of the quadrants arrays go through
+    them, so a device-resident record stays on the device. On Metal these writes stay on the torch stream, so the
+    caller must call 'torch.mps.synchronize' once before the next kernel.
     """
     for array, value in check_data(items, values):
-        if gs.use_zerocopy:
+        if isinstance(array, torch.Tensor):
+            array.copy_(torch.as_tensor(value, device=array.device))
+        elif gs.use_zerocopy:
             view = qd_to_torch(array, copy=False)
             view.copy_(torch.as_tensor(value, device=view.device))
         else:
@@ -3094,3 +3106,113 @@ def get_raycast_result(n_envs: int):
 
 
 GeomsInitAABB = qd.Tensor
+
+
+# =========================================== Sensors ===========================================
+
+
+@dataclasses.dataclass(eq=True, kw_only=False, frozen=True)
+class SensorsInfo:
+    """The per-sensor tables of one sensor type (see SensorArray): the first column of each sensor in the flat cache of
+    the type, and the read delay and jitter of each sensor per environment, in steps."""
+
+    kind: ClassVar[DataKind] = DataKind.INFO
+
+    cache_start: qd.Tensor = of_kind(DataKind.CONSTANT)
+    delays_ts: qd.Tensor
+    jitter_ts: qd.Tensor
+
+
+def get_sensors_info(_B, n_sensors):
+    return SensorsInfo(
+        cache_start=V(dtype=gs.qd_int, shape=(n_sensors,)),
+        delays_ts=V(dtype=gs.qd_int, shape=(_B, n_sensors)),
+        jitter_ts=V(dtype=gs.qd_float, shape=(_B, n_sensors)),
+    )
+
+
+@dataclasses.dataclass(eq=True, kw_only=False, frozen=True)
+class SensorsState:
+    """The caches and rings of one sensor type going through the ring pipeline (see SensorArray.build).
+
+    The working caches and the timeline rings hold the intermediate dtype of the type, the return caches and rings its
+    return dtype. A ring is laid slot-major, and its cursor holds the slot of the current step. The return rings and
+    caches are shaped () when the type reads its working caches directly.
+    """
+
+    kind: ClassVar[DataKind] = DataKind.STATE
+
+    ground_truth_cache: qd.Tensor
+    intermediate_cache: qd.Tensor
+    ground_truth_timeline: qd.Tensor
+    measured_timeline: qd.Tensor
+    timeline_cursor: qd.Tensor
+    ground_truth_return_timeline: qd.Tensor
+    measured_return_timeline: qd.Tensor
+    return_timeline_cursor: qd.Tensor
+    return_cache: qd.Tensor
+    ground_truth_return_cache: qd.Tensor
+
+
+def get_sensors_state(_B, n_cols, n_timeline, n_return_timeline, intermediate_dtype, return_dtype):
+    has_return_rings = n_return_timeline > 0
+    return SensorsState(
+        ground_truth_cache=V(dtype=intermediate_dtype, shape=(_B, n_cols)),
+        intermediate_cache=V(dtype=intermediate_dtype, shape=(_B, n_cols)),
+        ground_truth_timeline=V(dtype=intermediate_dtype, shape=(n_timeline, _B, n_cols)),
+        measured_timeline=V(dtype=intermediate_dtype, shape=(n_timeline, _B, n_cols)),
+        timeline_cursor=V(dtype=gs.qd_int, shape=(1,)),
+        ground_truth_return_timeline=V(
+            dtype=return_dtype, shape=maybe_shape((n_return_timeline, _B, n_cols), has_return_rings)
+        ),
+        measured_return_timeline=V(
+            dtype=return_dtype, shape=maybe_shape((n_return_timeline, _B, n_cols), has_return_rings)
+        ),
+        return_timeline_cursor=V(dtype=gs.qd_int, shape=maybe_shape((1,), has_return_rings)),
+        return_cache=V(dtype=return_dtype, shape=maybe_shape((_B, n_cols), has_return_rings)),
+        ground_truth_return_cache=V(dtype=return_dtype, shape=maybe_shape((_B, n_cols), has_return_rings)),
+    )
+
+
+@dataclasses.dataclass(eq=True, kw_only=False, frozen=True)
+class SensorsImperfectionsInfo:
+    """The hardware imperfections of one sensor type (see SimpleSensorArray), one value per element of the flat cache
+    and per environment, and the accumulated random walk of the measured branch."""
+
+    kind: ClassVar[DataKind] = DataKind.INFO
+
+    resolution: qd.Tensor
+    bias: qd.Tensor
+    random_walk: qd.Tensor
+    noise: qd.Tensor
+    cur_random_walk: qd.Tensor = of_kind(DataKind.STATE)
+
+
+def get_sensors_imperfections_info(_B, n_cols):
+    return SensorsImperfectionsInfo(
+        resolution=V(dtype=gs.qd_float, shape=(_B, n_cols)),
+        bias=V(dtype=gs.qd_float, shape=(_B, n_cols)),
+        random_walk=V(dtype=gs.qd_float, shape=(_B, n_cols)),
+        noise=V(dtype=gs.qd_float, shape=(_B, n_cols)),
+        cur_random_walk=V(dtype=gs.qd_float, shape=(_B, n_cols)),
+    )
+
+
+@dataclasses.dataclass(eq=True, kw_only=False, frozen=True)
+class SensorsLinksInfo:
+    """The link of each sensor of one type attached to a link (see LinkAttachedSensorArrayMixin), -1 for a static
+    sensor, and the pose offset of each sensor in the frame of its link per environment."""
+
+    kind: ClassVar[DataKind] = DataKind.INFO
+
+    links_idx: qd.Tensor = of_kind(DataKind.CONSTANT)
+    offsets_pos: qd.Tensor
+    offsets_quat: qd.Tensor
+
+
+def get_sensors_links_info(_B, n_sensors):
+    return SensorsLinksInfo(
+        links_idx=V(dtype=gs.qd_int, shape=(n_sensors,)),
+        offsets_pos=V(dtype=gs.qd_vec3, shape=(_B, n_sensors)),
+        offsets_quat=V(dtype=gs.qd_vec4, shape=(_B, n_sensors)),
+    )

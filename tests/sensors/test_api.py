@@ -58,7 +58,7 @@ def test_lazy_sensor_discovery(show_viewer, tmp_path):
                 return (1,)
 
             def _get_cache_dtype(self):
-                return gs.tc_float
+                return gs.qd_float
 
             def _update_cache(self):
                 pass
@@ -120,7 +120,7 @@ def test_post_process_requires_intermediate_override():
                 return (1,)
 
             def _get_cache_dtype(self):
-                return gs.tc_float
+                return gs.qd_float
 
             def _post_process(self, tensor, timeline, *, is_measured):
                 return tensor * 2
@@ -151,7 +151,7 @@ def test_pipeline_contract(tol):
             return (len(options.physics_imp),)
 
         def _get_cache_dtype(self):
-            return gs.tc_float
+            return gs.qd_float
 
         def build(self):
             super().build()
@@ -167,11 +167,11 @@ def test_pipeline_contract(tol):
             super().reset(envs_idx)
             self.step_counter = 0
 
-        def _update_raw_data(self, raw_data):
+        def _update_raw_data(self):
             # Same scalar raw value across all components and envs; per-component divergence is introduced by the
             # downstream hook vectors. 1-indexed step.
             self.step_counter += 1
-            raw_data.fill_(float(self.step_counter))
+            self._ground_truth_cache.fill_(float(self.step_counter))
 
         def _apply_physics_imperfections(self, slot_0, timeline):
             slot_0.add_(self.physics_imp)
@@ -217,7 +217,7 @@ def test_pipeline_contract(tol):
             return (1,)
 
         def _get_cache_dtype(self):
-            return gs.tc_float
+            return gs.qd_float
 
         def build(self):
             super().build()
@@ -227,9 +227,9 @@ def test_pipeline_contract(tol):
             super().reset(envs_idx)
             self.step_counter = 0
 
-        def _update_raw_data(self, raw_data):
+        def _update_raw_data(self):
             self.step_counter += 1
-            raw_data.fill_(float(self.step_counter))
+            self._ground_truth_cache.fill_(float(self.step_counter))
 
     class FakeSimpleSensor(SimpleSensor[FakeSimpleOptions, FakeSimpleSensorArray]):
         pass
@@ -341,9 +341,9 @@ def test_pipeline_contract(tol):
 
 
 @pytest.mark.required
-def test_pipeline_contract_uint8_delay(tol):
+def test_pipeline_contract_integer_delay(tol):
     # ZOH delay sampling must work on non-float return dtypes. A sensor whose `_post_process` casts a float
-    # intermediate to a `uint8` return stores `uint8` snapshots in the type's return-space ring; delay
+    # intermediate to an integer return stores integer snapshots in the type's return-space ring; delay
     # sampling reads those slots verbatim (the dtype-safe ZOH default). Verifies the slot is correctly typed
     # and the delayed values match the cast of `raw[k - delay]`.
     from genesis.engine.sensors.base_sensor import SimpleSensor, SimpleSensorArray
@@ -357,10 +357,10 @@ def test_pipeline_contract_uint8_delay(tol):
             return (1,)
 
         def _get_cache_dtype(self):
-            return torch.uint8
+            return gs.qd_int
 
         def _get_intermediate_dtype(self):
-            return gs.tc_float
+            return gs.qd_float
 
         def build(self):
             super().build()
@@ -370,12 +370,12 @@ def test_pipeline_contract_uint8_delay(tol):
             super().reset(envs_idx)
             self.step_counter = 0
 
-        def _update_raw_data(self, raw_data):
+        def _update_raw_data(self):
             self.step_counter += 1
-            raw_data.fill_(float(self.step_counter))
+            self._ground_truth_cache.fill_(float(self.step_counter))
 
         def _post_process(self, tensor, timeline, *, is_measured):
-            return tensor.clamp(0, 255).to(torch.uint8)
+            return tensor.clamp(0, 255).to(gs.tc_int)
 
     class FakeQuantizedSensor(SimpleSensor[FakeQuantizedOptions, FakeQuantizedSensorArray]):
         pass
@@ -394,14 +394,14 @@ def test_pipeline_contract_uint8_delay(tol):
     scene.reset()
 
     n_steps = 8
-    observed = np.zeros(n_steps, dtype=np.uint8)
+    observed = np.zeros(n_steps, dtype=gs.np_int)
     for i in range(n_steps):
         scene.step()
         observed[i] = tensor_to_array(sensor.read()).item()
 
     raw = np.arange(1, n_steps + 1, dtype=np.float32)
-    expected = np.where(raw - DELAY_STEPS >= 1, raw - DELAY_STEPS, 0.0).astype(np.uint8)
-    assert observed.dtype == np.uint8
+    expected = np.where(raw - DELAY_STEPS >= 1, raw - DELAY_STEPS, 0.0).astype(gs.np_int)
+    assert observed.dtype == gs.np_int
     assert_equal(observed, expected)
 
 

@@ -702,10 +702,10 @@ def qd_to_torch(
     *,
     copy: bool | None = None,
 ) -> torch.Tensor:
-    """Converts a Quadrants field / ndarray instance to a PyTorch tensor.
+    """Converts a Quadrants field / ndarray instance to a PyTorch tensor, passing a PyTorch tensor through.
 
     Args:
-        value (qd.Field | qd.Ndarray): Field or Ndarray to be converted.
+        value (qd.Field | qd.Ndarray | torch.Tensor): Field or Ndarray to be converted, or tensor to pass through.
         row_mask (optional): Rows to extract from batch dimension after transpose if requested.
         col_mask (optional): Columns to extract from batch dimension after transpose if requested.
         keepdim (bool): Whether to keep all dimensions even if masks are integers.
@@ -713,6 +713,9 @@ def qd_to_torch(
         copy (bool, optional): Wether to enforce returning a copy no matter what. None to avoid copy if possible
         without raising an exception if not.
     """
+    if isinstance(value, torch.Tensor):
+        tensor = value.clone() if copy else value
+        return _apply_masks(tensor, value, row_mask, col_mask, keepdim, copy, to_torch=True)
     if isinstance(value, qd.Tensor):
         value = value._unwrap()
 
@@ -766,10 +769,10 @@ def qd_to_numpy(
     *,
     copy: bool | None = None,
 ) -> np.ndarray:
-    """Converts a Quadrants field / ndarray instance to a Numpy array.
+    """Converts a Quadrants field / ndarray instance or a PyTorch tensor to a Numpy array.
 
     Args:
-        value (qd.Field | qd.Ndarray): Field or Ndarray to be converted.
+        value (qd.Field | qd.Ndarray | torch.Tensor): Field, Ndarray or tensor to be converted.
         row_mask (optional): Rows to extract from batch dimension after transpose if requested.
         col_mask (optional): Columns to extract from batch dimension after transpose if requested.
         keepdim (bool, optional): Whether to keep all dimensions even if masks are integers.
@@ -777,6 +780,12 @@ def qd_to_numpy(
         copy (bool, optional): Wether to enforce returning a copy no matter what. None to avoid copy if possible
         without raising an exception if not.
     """
+    if isinstance(value, torch.Tensor):
+        # A host tensor converts to a view of its memory, so an enforced copy is made on the host
+        array = tensor_to_array(value)
+        if copy and value.device.type == "cpu":
+            array = array.copy()
+        return _apply_masks(array, value, row_mask, col_mask, keepdim, copy, to_torch=False)
     if isinstance(value, qd.Tensor):
         value = value._unwrap()
 

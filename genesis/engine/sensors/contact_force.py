@@ -1,12 +1,13 @@
 from typing import TYPE_CHECKING
 
-import quadrants as qd
 import torch
+
+import quadrants as qd
 
 import genesis as gs
 from genesis.options.sensors import Contact as ContactSensorOptions
 from genesis.options.sensors import ContactForce as ContactForceSensorOptions
-from genesis.utils.geom import inv_transform_by_quat, qd_inv_transform_by_quat, transform_by_quat
+from genesis.utils.geom import inv_transform_by_quat, transform_by_quat
 from genesis.utils.misc import tensor_to_array
 
 from .base_sensor import LinkAttachedSensorMixin, RigidSensorArrayMixin, SimpleSensor, SimpleSensorArray
@@ -25,48 +26,6 @@ def _func_link_is_filtered(i_s: int, link: int, filter_links_idx: qd.types.ndarr
             is_filtered = True
             break
     return is_filtered
-
-
-@qd.kernel
-def _kernel_get_contacts_forces(
-    sensors_link_idx: qd.types.ndarray(),
-    filter_links_idx: qd.types.ndarray(),
-    contact_forces: qd.types.ndarray(),
-    link_a: qd.types.ndarray(),
-    link_b: qd.types.ndarray(),
-    links_quat: qd.types.ndarray(),
-    output: qd.types.ndarray(),
-):
-    for i_c, i_s, i_b in qd.ndrange(link_a.shape[-1], sensors_link_idx.shape[-1], output.shape[0]):
-        contact_data_link_a = link_a[i_b, i_c]
-        contact_data_link_b = link_b[i_b, i_c]
-        if contact_data_link_a == sensors_link_idx[i_s] or contact_data_link_b == sensors_link_idx[i_s]:
-            j_s = i_s * 3
-
-            quat_a = qd.Vector.zero(gs.qd_float, 4)
-            quat_b = qd.Vector.zero(gs.qd_float, 4)
-            for j in qd.static(range(4)):
-                quat_a[j] = links_quat[i_b, contact_data_link_a, j]
-                quat_b[j] = links_quat[i_b, contact_data_link_b, j]
-
-            force_vec = qd.Vector.zero(gs.qd_float, 3)
-            for j in qd.static(range(3)):
-                force_vec[j] = contact_forces[i_b, i_c, j]
-
-            force_a = qd_inv_transform_by_quat(-force_vec, quat_a)
-            force_b = qd_inv_transform_by_quat(force_vec, quat_b)
-
-            # Accumulate the force on whichever side is the sensor link, dropping it when the counterpart is filtered.
-            if contact_data_link_a == sensors_link_idx[i_s] and not _func_link_is_filtered(
-                i_s, contact_data_link_b, filter_links_idx
-            ):
-                for j in qd.static(range(3)):
-                    output[i_b, j_s + j] += force_a[j]
-            if contact_data_link_b == sensors_link_idx[i_s] and not _func_link_is_filtered(
-                i_s, contact_data_link_a, filter_links_idx
-            ):
-                for j in qd.static(range(3)):
-                    output[i_b, j_s + j] += force_b[j]
 
 
 class ContactFilterArrayMixin:
@@ -125,18 +84,18 @@ class ContactSensorArray(ContactFilterArrayMixin, RigidSensorArrayMixin, SimpleS
     def _get_return_format(self, options: ContactSensorOptions) -> tuple[int, ...]:
         return (1,)
 
-    def _get_cache_dtype(self) -> torch.dtype:
-        return gs.tc_bool
+    def _get_cache_dtype(self):
+        return gs.qd_bool
 
-    def _get_intermediate_dtype(self) -> torch.dtype:
-        # The kernel counts contacts in float; `_post_process` projects the count to the bool return
-        return gs.tc_float
+    def _get_intermediate_dtype(self):
+        # The contacts are counted in float; `_post_process` projects the count to the bool return
+        return gs.qd_float
 
-    def _update_raw_data(self, raw_data: torch.Tensor):
+    def _update_raw_data(self):
         all_contacts = self.solver.collider.get_contacts(as_tensor=True, to_torch=True)
         link_a, link_b = all_contacts["link_a"], all_contacts["link_b"]
         if link_a.shape[-1] == 0:
-            raw_data.zero_()
+            self._ground_truth_cache.zero_()
             return
         if self.solver.n_envs == 0:
             link_a, link_b = link_a[None], link_b[None]
@@ -144,7 +103,7 @@ class ContactSensorArray(ContactFilterArrayMixin, RigidSensorArrayMixin, SimpleS
         is_contact_a = link_a[..., None, :] == self.links_idx[..., None]
         is_contact_b = link_b[..., None, :] == self.links_idx[..., None]
         self._drop_filtered_counterpart_contacts(is_contact_a, is_contact_b, link_a, link_b)
-        raw_data.copy_((is_contact_a | is_contact_b).sum(dim=-1))
+        self._ground_truth_cache.copy_((is_contact_a | is_contact_b).sum(dim=-1))
 
     def _post_process(self, tensor: torch.Tensor, timeline, *, is_measured: bool) -> torch.Tensor:
         return tensor > self.thresholds
@@ -193,15 +152,15 @@ class ContactForceSensorArray(
     def _get_return_format(self, options: ContactForceSensorOptions) -> tuple[int, ...]:
         return (3,)
 
-    def _get_cache_dtype(self) -> torch.dtype:
-        return gs.tc_float
+    def _get_cache_dtype(self):
+        return gs.qd_float
 
-    def _get_intermediate_dtype(self) -> torch.dtype:
+    def _get_intermediate_dtype(self):
         # Same dtype as the return: the override only acknowledges the distinct intermediate buffer (see
         # SensorArray.__init_subclass__)
         return self._get_cache_dtype()
 
-    def _update_raw_data(self, raw_data: torch.Tensor):
+    def _update_raw_data(self):
         # Note that forcing GPU sync to operate on `slice(0, max(n_contacts))` is usually faster overall.
         all_contacts = self.solver.collider.get_contacts(as_tensor=True, to_torch=True)
         force, link_a, link_b = all_contacts["force"], all_contacts["link_a"], all_contacts["link_b"]
@@ -209,6 +168,7 @@ class ContactForceSensorArray(
             force, link_a, link_b = force[None], link_a[None], link_b[None]
 
         # Short-circuit if no contacts
+        raw_data = self._ground_truth_cache
         if link_a.shape[-1] == 0:
             raw_data.zero_()
             return
@@ -217,27 +177,15 @@ class ContactForceSensorArray(
         if self.solver.n_envs == 0:
             links_quat = links_quat[None]
 
-        if gs.use_zerocopy:
-            # Forces are aggregated BEFORE moving them in local frame for efficiency.
-            force_mask_a = link_a[:, None] == self.links_idx[None, :, None]
-            force_mask_b = link_b[:, None] == self.links_idx[None, :, None]
-            self._drop_filtered_counterpart_contacts(force_mask_a, force_mask_b, link_a, link_b)
-            force_mask = force_mask_b.to(dtype=gs.tc_float) - force_mask_a.to(dtype=gs.tc_float)
-            sensors_force = (force_mask[..., None] * force[:, None]).sum(dim=2)
-            sensors_quat = links_quat[:, self.links_idx]
-            # (B, n_sensors, 3), laid one sensor after the other in the flat cache
-            raw_data.copy_(inv_transform_by_quat(sensors_force, sensors_quat).reshape(raw_data.shape))
-        else:
-            raw_data.zero_()
-            _kernel_get_contacts_forces(
-                self.links_idx,
-                self.filter_links_idx,
-                force.contiguous(),
-                link_a.contiguous(),
-                link_b.contiguous(),
-                links_quat.contiguous(),
-                raw_data,
-            )
+        # Forces are aggregated BEFORE moving them in local frame for efficiency.
+        force_mask_a = link_a[:, None] == self.links_idx[None, :, None]
+        force_mask_b = link_b[:, None] == self.links_idx[None, :, None]
+        self._drop_filtered_counterpart_contacts(force_mask_a, force_mask_b, link_a, link_b)
+        force_mask = force_mask_b.to(dtype=gs.tc_float) - force_mask_a.to(dtype=gs.tc_float)
+        sensors_force = (force_mask[..., None] * force[:, None]).sum(dim=2)
+        sensors_quat = links_quat[:, self.links_idx]
+        # (B, n_sensors, 3), laid one sensor after the other in the flat cache
+        raw_data.copy_(inv_transform_by_quat(sensors_force, sensors_quat).reshape(raw_data.shape))
 
     def _post_process(self, tensor: torch.Tensor, timeline, *, is_measured: bool) -> torch.Tensor:
         # Saturate at max_force and zero out values below the min_force dead band. Applied after quantization (which

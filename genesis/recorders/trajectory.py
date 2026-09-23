@@ -520,22 +520,30 @@ class Trajectory:
         for name, value in values.items():
             if name == STEPS_FIELD:
                 continue
-            solver_name, array_name = name.split(".", 1)
+            holder_name, array_name = name.split(".", 1)
             if name.endswith(FLAGS_SUFFIX):
                 # Native booleans: the step hands these to kernels as template arguments.
-                flags[solver_name] = tuple(map(bool, value))
+                flags[holder_name] = tuple(map(bool, value))
             else:
-                arrays.setdefault(solver_name, {})[array_name] = value
+                arrays.setdefault(holder_name, {})[array_name] = value
+        # A frame names the solvers by their class and the sensor types by their sensor class (see 'Simulator.data').
+        # The scene description carries no sensor, so a scene built from the file holds none of the sensor types the
+        # frames carry, and their arrays are left out (see 'Scene.export').
+        solver_names = {type(solver).__name__ for solver in self._scene.sim.active_solvers}
+        sensor_names = set(self._scene.sim._sensor_manager.arrays)
         solvers = {}
-        for solver_name, solver_arrays in arrays.items():
-            if solver_name in flags:
-                is_pos_updated, is_vel_updated = flags[solver_name]
-                solvers[solver_name] = KinematicSolverCheckpoint(
-                    solver_arrays, {}, kinds, is_pos_updated, is_vel_updated
+        sensors = {}
+        for holder_name, holder_arrays in arrays.items():
+            if holder_name in flags:
+                is_pos_updated, is_vel_updated = flags[holder_name]
+                solvers[holder_name] = KinematicSolverCheckpoint(
+                    holder_arrays, {}, kinds, is_pos_updated, is_vel_updated
                 )
-            else:
-                solvers[solver_name] = SolverCheckpoint(solver_arrays, {}, kinds)
-        sim = SimulatorCheckpoint(steps=values[STEPS_FIELD], solvers=solvers)
+            elif holder_name in solver_names:
+                solvers[holder_name] = SolverCheckpoint(holder_arrays, {}, kinds)
+            elif holder_name in sensor_names:
+                sensors[holder_name] = SolverCheckpoint(holder_arrays, {}, kinds)
+        sim = SimulatorCheckpoint(steps=values[STEPS_FIELD], solvers=solvers, sensors=sensors)
         self._scene.__setstate__(
             self._checkpoint_class(scene=self._scene.desc, digest=self._digest, layout=self._layout, sim=sim)
         )

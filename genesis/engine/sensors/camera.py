@@ -2,16 +2,20 @@
 Camera sensors for rendering: Rasterizer, Raytracer, and Batch Renderer.
 """
 
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 import numpy as np
 import torch
+
+import quadrants as qd
 
 import genesis as gs
 from genesis.engine.solvers.base_solver import Solver, StateChange, Subscriber
 from genesis.options.renderers import BatchRenderer as BatchRendererOptions
 from genesis.options.sensors import BatchRendererCameraOptions, RasterizerCameraOptions, RaytracerCameraOptions
 from genesis.options.vis import DirectionalLight, PointLight, VisOptions
+from genesis.utils.array_class import DataItem, DataKind
 from genesis.utils.geom import (
     T_to_quat,
     T_to_trans,
@@ -146,8 +150,8 @@ class CameraSensorArray(LinkAttachedSensorArrayMixin, SensorArray[OptionsT, Came
         w, h = options.res
         return ((h, w, 3),)
 
-    def _get_cache_dtype(self) -> torch.dtype:
-        return torch.uint8
+    def _get_cache_dtype(self):
+        return qd.u8
 
     def _draw_debug(self, i_s: int, context: "RasterizerContext"):
         """A camera draws nothing."""
@@ -200,6 +204,15 @@ class CameraSensorArray(LinkAttachedSensorArrayMixin, SensorArray[OptionsT, Came
         for solver, subscriber in self._geometry_subscriptions:
             solver.unsubscribe(subscriber)
         self._geometry_subscriptions.clear()
+
+    @property
+    def data(self) -> Iterator[DataItem]:
+        """Yield the tables of the type, then the frames of each camera and the step each frame was rendered at, so a
+        checkpoint carries the frames and a scene put back in it reads them without a render."""
+        yield from super().data
+        for i_s, images in enumerate(self.images):
+            yield DataItem(f"images.{i_s}", images, DataKind.STATE)
+        yield DataItem("rendered_steps", self._rendered_steps, DataKind.STATE)
 
     # ========================== Attachment handling ==========================
 
