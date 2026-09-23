@@ -1,14 +1,19 @@
+import dataclasses
 import math
+from collections.abc import Iterator
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, NamedTuple
+from typing import TYPE_CHECKING, Callable, ClassVar, NamedTuple
 
 import numpy as np
-import quadrants as qd
 import torch
 import torch.nn.functional as F
 
+import quadrants as qd
+
 import genesis as gs
+import genesis.utils.array_class as array_class
 import genesis.utils.geom as gu
+from genesis.utils.array_class import V, DataItem, DataKind, maybe_shape
 from genesis.utils.misc import gaussian_crosstalk_kernel
 
 from .raycaster import RaycastContext
@@ -491,10 +496,32 @@ MAX_CONTACTS_PER_SENSOR = 1024
 MAX_GEOMS_PER_SENSOR = 64
 
 
+@dataclasses.dataclass(eq=True, kw_only=False, frozen=True)
+class ContactPrefilterState:
+    """The compact contact and opposing-geom lists of each (environment, sensor) pair of one tactile type (see
+    ContactPrefilterArrayMixin), each list with its count."""
+
+    kind: ClassVar[DataKind] = DataKind.SCRATCH
+
+    sensor_contacts_idx: qd.Tensor
+    sensor_n_contacts: qd.Tensor
+    sensor_geoms_idx: qd.Tensor
+    sensor_n_geoms: qd.Tensor
+
+
+def get_contact_prefilter_state(_B, n_sensors):
+    return ContactPrefilterState(
+        sensor_contacts_idx=V(dtype=gs.qd_int, shape=(_B, n_sensors, MAX_CONTACTS_PER_SENSOR)),
+        sensor_n_contacts=V(dtype=gs.qd_int, shape=(_B, n_sensors)),
+        sensor_geoms_idx=V(dtype=gs.qd_int, shape=(_B, n_sensors, MAX_GEOMS_PER_SENSOR)),
+        sensor_n_geoms=V(dtype=gs.qd_int, shape=(_B, n_sensors)),
+    )
+
+
 class ContactPrefilterArrayMixin:
     """
-    Array mixin holding the per-(env, sensor) prefilter buffers of the tactile sensors whose kernels query the contacts
-    of the collider per probe.
+    Array mixin holding the per-(env, sensor) prefilter lists of the tactile sensors whose kernels query the contacts
+    of the collider per probe, in ``prefilter_state`` (see ContactPrefilterState).
 
     KinematicTaxel and ContactDepthProbe populate them each step in ``kinematic_tactile.py``:
 
@@ -511,15 +538,12 @@ class ContactPrefilterArrayMixin:
     def build(self):
         super().build()
 
-        # The per-(env, sensor) contact prefilter buffers the per-step kernel writes into, sized once for every sensor
-        self.sensor_contacts_idx = torch.zeros(
-            (self._sim._B, self.n_sensors, MAX_CONTACTS_PER_SENSOR), dtype=gs.tc_int, device=gs.device
-        )
-        self.sensor_n_contacts = torch.zeros((self._sim._B, self.n_sensors), dtype=gs.tc_int, device=gs.device)
-        self.sensor_geoms_idx = torch.zeros(
-            (self._sim._B, self.n_sensors, MAX_GEOMS_PER_SENSOR), dtype=gs.tc_int, device=gs.device
-        )
-        self.sensor_n_geoms = torch.zeros((self._sim._B, self.n_sensors), dtype=gs.tc_int, device=gs.device)
+        self.prefilter_state = get_contact_prefilter_state(self._sim._B, self.n_sensors)
+
+    @property
+    def data(self) -> Iterator[DataItem]:
+        yield from super().data
+        yield from array_class.iter_data(self.prefilter_state, "prefilter_state")
 
 
 # ============================ Contact depth query mode (SDF vs raycast) ============================
@@ -536,9 +560,10 @@ class ContactDepthQueryArrayMixin:
 
     When mode is ``"raycast"``, the collision/visual BVHs come from the ``RaycastContext`` the array fetches from
     ``SensorManager`` at build and reads as ``self._raycast``, built lazily on raycast opt-in and refreshed once per
-    step by ``SensorManager``. ``sensor_candidate_geom_mask`` is a per-(env, sensor, geom) bool gate - scattered per step from
-    the contact prefilter (KinematicTactile family) or once at build from ``sensor_track_geom_idx`` (ElastomerTaxel) -
-    so BVH leaves whose ``faces_info.geom_idx`` falls outside the mask are skipped.
+    step by ``SensorManager``. ``sensor_candidate_geom_mask`` is a per-(env, sensor, geom) bool gate - scattered per
+    step from the contact prefilter (KinematicTactile family) or once at build from ``sensor_track_geom_idx``
+    (ElastomerTaxel) - so BVH leaves whose ``faces_info.geom_idx`` falls outside the mask are skipped. It is shaped ()
+    in the SDF mode.
     """
 
     def build(self):
@@ -554,13 +579,20 @@ class ContactDepthQueryArrayMixin:
             )
         self.contact_depth_query = modes.pop() if modes else None
         self._raycast = self._manager.get_context(RaycastContext)
-        if self.contact_depth_query == "raycast":
+        is_raycast = self.contact_depth_query == "raycast"
+        if is_raycast:
             self._raycast.activate()
-            self.sensor_candidate_geom_mask = torch.zeros(
-                (self._sim._B, self.n_sensors, self._sim.rigid_solver.n_geoms), dtype=gs.tc_bool, device=gs.device
-            )
         else:
             self._sim.rigid_solver.collider.activate_sdf()
+        mask_shape = (self._sim._B, self.n_sensors, self._sim.rigid_solver.n_geoms)
+        self.sensor_candidate_geom_mask = V(dtype=gs.qd_bool, shape=maybe_shape(mask_shape, is_raycast))
+
+    @property
+    def data(self) -> Iterator[DataItem]:
+        yield from super().data
+        yield from array_class.iter_data(
+            self.sensor_candidate_geom_mask, "sensor_candidate_geom_mask", DataKind.SCRATCH
+        )
 
 
 # ============================ ViscoelasticHysteresis ============================
@@ -605,6 +637,12 @@ class ViscoelasticHysteresisArrayMixin:
 
         self.viscoelastic_xi[envs_idx] = 0.0
         self.viscoelastic_prev_input[envs_idx] = 0.0
+
+    @property
+    def data(self) -> Iterator[DataItem]:
+        yield from super().data
+        yield DataItem("viscoelastic_xi", self.viscoelastic_xi, DataKind.STATE)
+        yield DataItem("viscoelastic_prev_input", self.viscoelastic_prev_input, DataKind.STATE)
 
     def _apply_transform(self, data: torch.Tensor, timeline: "TensorRingBuffer", *, is_measured: bool):
         super()._apply_transform(data, timeline, is_measured=is_measured)
@@ -676,8 +714,8 @@ class SpatialCrosstalkArrayMixin:
                 CrosstalkMeta(
                     g_ny=int(layout_shape[0]),
                     g_nx=int(layout_shape[1]),
-                    probe_start=int(self.sensor_probe_start[i_s].item()),
-                    cache_start=int(self.sensors_cache_start[i_s].item()),
+                    probe_start=self.probe_starts[i_s],
+                    cache_start=self._sensors_cache_offset[i_s],
                     n_groups=n_groups,
                 )
             )

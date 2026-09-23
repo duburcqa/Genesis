@@ -1,8 +1,11 @@
-from typing import TYPE_CHECKING, NamedTuple
+import dataclasses
+from collections.abc import Iterator
+from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 import numpy as np
-import quadrants as qd
 import torch
+
+import quadrants as qd
 
 import genesis as gs
 import genesis.utils.array_class as array_class
@@ -13,6 +16,8 @@ from genesis.engine.solvers.rigid.collider.utils import func_point_in_geom_aabb
 from genesis.options.sensors import ContactDepthProbe as ContactDepthProbeOptions
 from genesis.options.sensors import ContactProbe as ContactProbeOptions
 from genesis.options.sensors import KinematicTaxel as KinematicTaxelOptions
+from genesis.utils.array_class import V, DataItem, DataKind
+from genesis.utils.misc import qd_to_torch
 from genesis.utils.raycast_qd import closest_point_on_triangle, get_triangle_vertices, triangle_face_normal
 
 from .base_sensor import LinkAttachedSensorMixin, RigidSensorArrayMixin, SimpleSensor, SimpleSensorArray
@@ -21,6 +26,7 @@ from .probe import ProbeSensorArrayMixin, ProbeSensorMixin, func_noised_probe_ra
 from .tactile_shared import (
     ContactDepthQueryArrayMixin,
     ContactPrefilterArrayMixin,
+    ContactPrefilterState,
     SpatialCrosstalkArrayMixin,
     ViscoelasticHysteresisArrayMixin,
     func_sphere_intersects_aabb,
@@ -31,16 +37,39 @@ if TYPE_CHECKING:
     from genesis.vis.rasterizer_context import RasterizerContext
 
 
+@dataclasses.dataclass(eq=True, kw_only=False, frozen=True)
+class KinematicTaxelInfo:
+    """The spring-damper parameters of each kinematic taxel sensor: normal stiffness, damping and exponent, shear and
+    twist scalars."""
+
+    kind: ClassVar[DataKind] = DataKind.CONSTANT
+
+    normal_stiffness: qd.Tensor
+    normal_damping: qd.Tensor
+    normal_exponent: qd.Tensor
+    shear_scalar: qd.Tensor
+    twist_scalar: qd.Tensor
+
+
+def get_kinematic_taxel_info(n_sensors):
+    return KinematicTaxelInfo(
+        normal_stiffness=V(dtype=gs.qd_float, shape=(n_sensors,)),
+        normal_damping=V(dtype=gs.qd_float, shape=(n_sensors,)),
+        normal_exponent=V(dtype=gs.qd_float, shape=(n_sensors,)),
+        shear_scalar=V(dtype=gs.qd_float, shape=(n_sensors,)),
+        twist_scalar=V(dtype=gs.qd_float, shape=(n_sensors,)),
+    )
+
+
 @qd.func
 def _func_query_contact_depth_penetration(
     i_b: int,
     i_s: int,
-    sensor_geoms_idx: qd.types.ndarray(),
     probe_pos: qd.types.vector(3),
     probe_radius_gt: float,
     probe_radius_m: float,
-    sensor_n_geoms: qd.types.ndarray(),
     dyn_state: array_class.DynState,
+    prefilter_state: ContactPrefilterState,
     dyn_info: array_class.DynInfo,
     collider_info: array_class.ColliderInfo,
 ):
@@ -51,9 +80,9 @@ def _func_query_contact_depth_penetration(
     max_pen_gt = gs.qd_float(0.0)
     max_pen_m = gs.qd_float(0.0)
 
-    n_g = sensor_n_geoms[i_b, i_s]
+    n_g = prefilter_state.sensor_n_geoms[i_b, i_s]
     for i_g_ in range(n_g):
-        i_g = sensor_geoms_idx[i_b, i_s, i_g_]
+        i_g = prefilter_state.sensor_geoms_idx[i_b, i_s, i_g_]
         g_pos = dyn_state.geoms.pos[i_g, i_b]
         g_quat = dyn_state.geoms.quat[i_g, i_b]
         sd = sdf.sdf_func_world_local(i_g, probe_pos, g_pos, g_quat, dyn_info.geoms, collider_info.sdf)
@@ -69,11 +98,10 @@ def _func_query_contact_depth_penetration(
 
 @qd.kernel
 def _kernel_build_sensor_contact_idx(
-    sensor_link_idx: qd.types.ndarray(),
     filter_links_idx: qd.types.ndarray(),
-    sensor_contacts_idx: qd.types.ndarray(),
-    sensor_n_contacts: qd.types.ndarray(),
     collider_state: array_class.ColliderState,
+    prefilter_state: ContactPrefilterState,
+    links_info: array_class.SensorsLinksInfo,
 ):
     """
     Build the compact contact index of each (environment, sensor) pair for the KinematicTaxel pre-pass.
@@ -85,11 +113,11 @@ def _kernel_build_sensor_contact_idx(
     count reaching the last dimension of ``sensor_contacts_idx``) truncates the list silently (see the
     ``MAX_CONTACTS_PER_SENSOR`` comment in tactile_shared.py).
     """
-    n_sensors = sensor_link_idx.shape[0]
-    n_batches = sensor_n_contacts.shape[0]
-    max_per_sensor = sensor_contacts_idx.shape[2]
+    n_sensors = links_info.links_idx.shape[0]
+    n_batches = prefilter_state.sensor_n_contacts.shape[0]
+    max_per_sensor = prefilter_state.sensor_contacts_idx.shape[2]
     for i_b, i_s in qd.ndrange(n_batches, n_sensors):
-        link = sensor_link_idx[i_s]
+        link = links_info.links_idx[i_s]
         count = gs.qd_int(0)
         n_c = collider_state.n_contacts[i_b]
         for i_c in range(n_c):
@@ -100,18 +128,17 @@ def _kernel_build_sensor_contact_idx(
             is_on_a = link_a == link and not _func_link_is_filtered(i_s, link_b, filter_links_idx)
             is_on_b = link_b == link and not _func_link_is_filtered(i_s, link_a, filter_links_idx)
             if is_on_a or is_on_b:
-                sensor_contacts_idx[i_b, i_s, count] = i_c
+                prefilter_state.sensor_contacts_idx[i_b, i_s, count] = i_c
                 count = count + 1
-        sensor_n_contacts[i_b, i_s] = count
+        prefilter_state.sensor_n_contacts[i_b, i_s] = count
 
 
 @qd.kernel
 def _kernel_build_sensor_geom_idx(
-    sensor_link_idx: qd.types.ndarray(),
     filter_links_idx: qd.types.ndarray(),
-    sensor_geoms_idx: qd.types.ndarray(),
-    sensor_n_geoms: qd.types.ndarray(),
     collider_state: array_class.ColliderState,
+    prefilter_state: ContactPrefilterState,
+    links_info: array_class.SensorsLinksInfo,
 ):
     """
     Build the compact, deduplicated list of the opposing contacting geoms of each (environment, sensor) pair for the
@@ -125,11 +152,11 @@ def _kernel_build_sensor_geom_idx(
     stays out of the per-probe loops. An overflow of the cap (a count reaching the last dimension of
     ``sensor_geoms_idx``) truncates the list silently (see the ``MAX_GEOMS_PER_SENSOR`` comment in tactile_shared.py).
     """
-    n_sensors = sensor_link_idx.shape[0]
-    n_batches = sensor_n_geoms.shape[0]
-    max_per_sensor = sensor_geoms_idx.shape[2]
+    n_sensors = links_info.links_idx.shape[0]
+    n_batches = prefilter_state.sensor_n_geoms.shape[0]
+    max_per_sensor = prefilter_state.sensor_geoms_idx.shape[2]
     for i_b, i_s in qd.ndrange(n_batches, n_sensors):
-        link = sensor_link_idx[i_s]
+        link = links_info.links_idx[i_s]
         count = gs.qd_int(0)
         n_c = collider_state.n_contacts[i_b]
         for i_c in range(n_c):
@@ -147,24 +174,23 @@ def _kernel_build_sensor_geom_idx(
                     )
                     already = False
                     for i_seen in range(count):
-                        if sensor_geoms_idx[i_b, i_s, i_seen] == i_g:
+                        if prefilter_state.sensor_geoms_idx[i_b, i_s, i_seen] == i_g:
                             already = True
                     if not already and count < max_per_sensor:
-                        sensor_geoms_idx[i_b, i_s, count] = i_g
+                        prefilter_state.sensor_geoms_idx[i_b, i_s, count] = i_g
                         count = count + 1
-        sensor_n_geoms[i_b, i_s] = count
+        prefilter_state.sensor_n_geoms[i_b, i_s] = count
 
 
 @qd.func
 def _func_query_contact_depth(
     i_b: int,
     i_s: int,
-    sensor_geoms_idx: qd.types.ndarray(),
     probe_pos: qd.types.vector(3),
     probe_radius_gt: float,
     probe_radius_m: float,
-    sensor_n_geoms: qd.types.ndarray(),
     dyn_state: array_class.DynState,
+    prefilter_state: ContactPrefilterState,
     dyn_info: array_class.DynInfo,
     rigid_info: array_class.RigidInfo,
     collider_info: array_class.ColliderInfo,
@@ -189,9 +215,9 @@ def _func_query_contact_depth(
     contact_normal_m = qd.Vector.zero(gs.qd_float, 3)
 
     aabb_expansion = qd.max(probe_radius_gt, probe_radius_m)
-    n_g = sensor_n_geoms[i_b, i_s]
+    n_g = prefilter_state.sensor_n_geoms[i_b, i_s]
     for i_g_ in range(n_g):
-        i_g = sensor_geoms_idx[i_b, i_s, i_g_]
+        i_g = prefilter_state.sensor_geoms_idx[i_b, i_s, i_g_]
         if func_point_in_geom_aabb(i_g, i_b, probe_pos, aabb_expansion, dyn_state):
             g_pos = dyn_state.geoms.pos[i_g, i_b]
             g_quat = dyn_state.geoms.quat[i_g, i_b]
@@ -273,39 +299,35 @@ def _func_kinematic_spring_damper(
 
 @qd.kernel
 def _kernel_kinematic_taxel(
+    i_slot: int,
+    measured_equals_gt: int,
     probe_sensor_idx: qd.types.ndarray(),
-    links_idx: qd.types.ndarray(),
-    sensor_cache_start: qd.types.ndarray(),
     sensor_probe_start: qd.types.ndarray(),
-    sensor_geoms_idx: qd.types.ndarray(),
+    n_probes_per_sensor: qd.types.ndarray(),
     probe_positions_local: qd.types.ndarray(),
     probe_radii: qd.types.ndarray(),
     probe_radii_noise: qd.types.ndarray(),
     probe_gains: qd.types.ndarray(),
-    normal_stiffness: qd.types.ndarray(),
-    normal_damping: qd.types.ndarray(),
-    normal_exponent: qd.types.ndarray(),
-    shear_scalar: qd.types.ndarray(),
-    twist_scalar: qd.types.ndarray(),
-    n_probes_per_sensor: qd.types.ndarray(),
-    sensor_n_geoms: qd.types.ndarray(),
-    output_gt: qd.types.ndarray(),
-    output_measured: qd.types.ndarray(),
+    ground_truth_timeline: qd.Tensor,
+    measured_timeline: qd.Tensor,
     dyn_state: array_class.DynState,
+    prefilter_state: ContactPrefilterState,
     dyn_info: array_class.DynInfo,
     rigid_info: array_class.RigidInfo,
     collider_info: array_class.ColliderInfo,
+    links_info: array_class.SensorsLinksInfo,
+    sensors_cache_start: qd.Tensor,
+    taxel_info: KinematicTaxelInfo,
     collider_static_config: qd.template(),
     eps: float,
-    measured_equals_gt: int,
 ):
     total_n_probes = probe_positions_local.shape[0]
-    n_batches = output_gt.shape[0]
+    n_batches = ground_truth_timeline.shape[1]
 
     for i_p, i_b in qd.ndrange(total_n_probes, n_batches):
         i_s = probe_sensor_idx[i_p]
         probe_idx_in_sensor = i_p - sensor_probe_start[i_s]
-        cache_start = sensor_cache_start[i_s]
+        cache_start = sensors_cache_start[i_s]
         n_probes = n_probes_per_sensor[i_s]
         force_start = cache_start + probe_idx_in_sensor * 3
         torque_start = cache_start + n_probes * 3 + probe_idx_in_sensor * 3
@@ -313,17 +335,17 @@ def _kernel_kinematic_taxel(
         # Inactive filler probe (probe_radius == 0): reads zero force/torque, no contact query.
         if probe_radii[i_p] <= gs.qd_float(0.0):
             for j in qd.static(range(3)):
-                output_gt[i_b, force_start + j] = gs.qd_float(0.0)
-                output_gt[i_b, torque_start + j] = gs.qd_float(0.0)
-                output_measured[i_b, force_start + j] = gs.qd_float(0.0)
-                output_measured[i_b, torque_start + j] = gs.qd_float(0.0)
+                ground_truth_timeline[i_slot, i_b, force_start + j] = gs.qd_float(0.0)
+                ground_truth_timeline[i_slot, i_b, torque_start + j] = gs.qd_float(0.0)
+                measured_timeline[i_slot, i_b, force_start + j] = gs.qd_float(0.0)
+                measured_timeline[i_slot, i_b, torque_start + j] = gs.qd_float(0.0)
             continue
 
         probe_pos_local = qd.Vector(
             [probe_positions_local[i_p, 0], probe_positions_local[i_p, 1], probe_positions_local[i_p, 2]]
         )
 
-        sensor_link_idx = links_idx[i_s]
+        sensor_link_idx = links_info.links_idx[i_s]
         link_pos = dyn_state.links.pos[sensor_link_idx, i_b]
         link_quat = dyn_state.links.quat[sensor_link_idx, i_b]
 
@@ -346,12 +368,11 @@ def _kernel_kinematic_taxel(
         ) = _func_query_contact_depth(
             i_b,
             i_s,
-            sensor_geoms_idx,
             probe_pos,
             probe_radius,
             probe_radius_m,
-            sensor_n_geoms,
             dyn_state,
+            prefilter_state,
             dyn_info,
             rigid_info,
             collider_info,
@@ -368,11 +389,11 @@ def _kernel_kinematic_taxel(
             probe_pos,
             probe_pos_local,
             link_quat,
-            normal_stiffness[i_s],
-            normal_damping[i_s],
-            normal_exponent[i_s],
-            shear_scalar[i_s],
-            twist_scalar[i_s],
+            taxel_info.normal_stiffness[i_s],
+            taxel_info.normal_damping[i_s],
+            taxel_info.normal_exponent[i_s],
+            taxel_info.shear_scalar[i_s],
+            taxel_info.twist_scalar[i_s],
             dyn_state,
         )
 
@@ -392,57 +413,57 @@ def _kernel_kinematic_taxel(
                 probe_pos,
                 probe_pos_local,
                 link_quat,
-                normal_stiffness[i_s],
-                normal_damping[i_s],
-                normal_exponent[i_s],
-                shear_scalar[i_s],
-                twist_scalar[i_s],
+                taxel_info.normal_stiffness[i_s],
+                taxel_info.normal_damping[i_s],
+                taxel_info.normal_exponent[i_s],
+                taxel_info.shear_scalar[i_s],
+                taxel_info.twist_scalar[i_s],
                 dyn_state,
             )
 
         for j in qd.static(range(3)):
-            output_gt[i_b, force_start + j] = force_local_gt[j]
-            output_gt[i_b, torque_start + j] = torque_local_gt[j]
-            output_measured[i_b, force_start + j] = force_local_m[j]
-            output_measured[i_b, torque_start + j] = torque_local_m[j]
+            ground_truth_timeline[i_slot, i_b, force_start + j] = force_local_gt[j]
+            ground_truth_timeline[i_slot, i_b, torque_start + j] = torque_local_gt[j]
+            measured_timeline[i_slot, i_b, force_start + j] = force_local_m[j]
+            measured_timeline[i_slot, i_b, torque_start + j] = torque_local_m[j]
 
 
 @qd.kernel
 def _kernel_contact_depth_probe(
+    i_slot: int,
     probe_sensor_idx: qd.types.ndarray(),
-    links_idx: qd.types.ndarray(),
-    sensor_cache_start: qd.types.ndarray(),
     sensor_probe_start: qd.types.ndarray(),
-    sensor_geoms_idx: qd.types.ndarray(),
     probe_positions_local: qd.types.ndarray(),
     probe_radii: qd.types.ndarray(),
     probe_radii_noise: qd.types.ndarray(),
     probe_gains: qd.types.ndarray(),
-    sensor_n_geoms: qd.types.ndarray(),
-    output_gt: qd.types.ndarray(),
-    output_measured: qd.types.ndarray(),
+    ground_truth_timeline: qd.Tensor,
+    measured_timeline: qd.Tensor,
     dyn_state: array_class.DynState,
+    prefilter_state: ContactPrefilterState,
     dyn_info: array_class.DynInfo,
     collider_info: array_class.ColliderInfo,
+    links_info: array_class.SensorsLinksInfo,
+    sensors_cache_start: qd.Tensor,
 ):
     total_n_probes = probe_positions_local.shape[0]
-    n_batches = output_gt.shape[0]
+    n_batches = ground_truth_timeline.shape[1]
 
     for i_p, i_b in qd.ndrange(total_n_probes, n_batches):
         i_s = probe_sensor_idx[i_p]
+        cache_idx = sensors_cache_start[i_s] + i_p - sensor_probe_start[i_s]
 
         # Inactive filler probe (probe_radius == 0): reads zero depth (which contact-probe interprets as no contact).
         if probe_radii[i_p] <= gs.qd_float(0.0):
-            cache_idx = sensor_cache_start[i_s] + i_p - sensor_probe_start[i_s]
-            output_gt[i_b, cache_idx] = gs.qd_float(0.0)
-            output_measured[i_b, cache_idx] = gs.qd_float(0.0)
+            ground_truth_timeline[i_slot, i_b, cache_idx] = gs.qd_float(0.0)
+            measured_timeline[i_slot, i_b, cache_idx] = gs.qd_float(0.0)
             continue
 
         probe_pos_local = qd.Vector(
             [probe_positions_local[i_p, 0], probe_positions_local[i_p, 1], probe_positions_local[i_p, 2]]
         )
 
-        sensor_link_idx = links_idx[i_s]
+        sensor_link_idx = links_info.links_idx[i_s]
         link_pos = dyn_state.links.pos[sensor_link_idx, i_b]
         link_quat = dyn_state.links.quat[sensor_link_idx, i_b]
 
@@ -455,21 +476,12 @@ def _kernel_contact_depth_probe(
         )
 
         max_penetration_gt, max_penetration_m = _func_query_contact_depth_penetration(
-            i_b,
-            i_s,
-            sensor_geoms_idx,
-            probe_pos,
-            probe_radius,
-            probe_radius_m,
-            sensor_n_geoms,
-            dyn_state,
-            dyn_info,
-            collider_info,
+            i_b, i_s, probe_pos, probe_radius, probe_radius_m, dyn_state, prefilter_state, dyn_info, collider_info
         )
-        max_penetration_m = max_penetration_m * probe_gains[i_b, i_p]  # gain on measured branch only
-        cache_idx = sensor_cache_start[i_s] + i_p - sensor_probe_start[i_s]
-        output_gt[i_b, cache_idx] = max_penetration_gt
-        output_measured[i_b, cache_idx] = max_penetration_m
+        # The gain applies to the measured branch only
+        max_penetration_m = max_penetration_m * probe_gains[i_b, i_p]
+        ground_truth_timeline[i_slot, i_b, cache_idx] = max_penetration_gt
+        measured_timeline[i_slot, i_b, cache_idx] = max_penetration_m
 
 
 # ============================ Raycast / BVH contact-depth path ============================
@@ -477,11 +489,10 @@ def _kernel_contact_depth_probe(
 
 @qd.kernel
 def _kernel_build_sensor_candidate_geom_mask(
-    sensor_link_idx: qd.types.ndarray(),
-    sensor_contacts_idx: qd.types.ndarray(),
-    sensor_n_contacts: qd.types.ndarray(),
-    sensor_candidate_geom_mask: qd.types.ndarray(),
+    sensor_candidate_geom_mask: qd.Tensor,
     collider_state: array_class.ColliderState,
+    prefilter_state: ContactPrefilterState,
+    links_info: array_class.SensorsLinksInfo,
 ):
     """
     Scatter the per-(env, sensor) candidate-geom bitmask from the prefiltered contact list.
@@ -493,16 +504,16 @@ def _kernel_build_sensor_candidate_geom_mask(
     surface and pin the reported depth to ``probe_radius``, whatever the pressing object. The counterpart filter is
     already applied while building ``sensor_contacts_idx``, so every listed contact is an allowed one.
     """
-    n_batches = sensor_n_contacts.shape[0]
-    n_sensors = sensor_n_contacts.shape[1]
+    n_batches = prefilter_state.sensor_n_contacts.shape[0]
+    n_sensors = prefilter_state.sensor_n_contacts.shape[1]
     n_geoms = sensor_candidate_geom_mask.shape[2]
     for i_b, i_s in qd.ndrange(n_batches, n_sensors):
         for i_g in range(n_geoms):
             sensor_candidate_geom_mask[i_b, i_s, i_g] = False
-        link = sensor_link_idx[i_s]
-        n_c = sensor_n_contacts[i_b, i_s]
+        link = links_info.links_idx[i_s]
+        n_c = prefilter_state.sensor_n_contacts[i_b, i_s]
         for i_c_ in range(n_c):
-            i_c = sensor_contacts_idx[i_b, i_s, i_c_]
+            i_c = prefilter_state.sensor_contacts_idx[i_b, i_s, i_c_]
             if collider_state.contact_data.link_a[i_c, i_b] == link:
                 sensor_candidate_geom_mask[i_b, i_s, collider_state.contact_data.geom_b[i_c, i_b]] = True
             if collider_state.contact_data.link_b[i_c, i_b] == link:
@@ -519,7 +530,7 @@ def _func_query_contact_depth_penetration_bvh(
     probe_radius_m: float,
     bvh_nodes: qd.template(),
     bvh_morton_codes: qd.template(),
-    sensor_candidate_geom_mask: qd.types.ndarray(),
+    sensor_candidate_geom_mask: qd.template(),
     dyn_state: array_class.DynState,
     dyn_info: array_class.DynInfo,
 ):
@@ -593,7 +604,7 @@ def _func_query_contact_depth_bvh(
     probe_radius_m: float,
     bvh_nodes: qd.template(),
     bvh_morton_codes: qd.template(),
-    sensor_candidate_geom_mask: qd.types.ndarray(),
+    sensor_candidate_geom_mask: qd.template(),
     dyn_state: array_class.DynState,
     dyn_info: array_class.DynInfo,
 ):
@@ -667,44 +678,45 @@ def _func_query_contact_depth_bvh(
 
 @qd.kernel(fastcache=False)
 def _kernel_contact_depth_probe_bvh(
+    i_slot: int,
     probe_sensor_idx: qd.types.ndarray(),
-    links_idx: qd.types.ndarray(),
     env_bvh_idx_a: qd.types.ndarray(),
     env_bvh_idx_b: qd.types.ndarray(),
-    sensor_cache_start: qd.types.ndarray(),
     sensor_probe_start: qd.types.ndarray(),
     probe_positions_local: qd.types.ndarray(),
     probe_radii: qd.types.ndarray(),
     probe_radii_noise: qd.types.ndarray(),
     probe_gains: qd.types.ndarray(),
-    sensor_candidate_geom_mask: qd.types.ndarray(),
+    sensor_candidate_geom_mask: qd.Tensor,
     bvh_nodes_a: qd.template(),
     bvh_morton_codes_a: qd.template(),
     bvh_nodes_b: qd.template(),
     bvh_morton_codes_b: qd.template(),
-    output_gt: qd.types.ndarray(),
-    output_measured: qd.types.ndarray(),
+    ground_truth_timeline: qd.Tensor,
+    measured_timeline: qd.Tensor,
     dyn_state: array_class.DynState,
     dyn_info: array_class.DynInfo,
+    links_info: array_class.SensorsLinksInfo,
+    sensors_cache_start: qd.Tensor,
     is_split: qd.template(),
 ):
     total_n_probes = probe_positions_local.shape[0]
-    n_batches = output_gt.shape[0]
+    n_batches = ground_truth_timeline.shape[1]
 
     for i_p, i_b in qd.ndrange(total_n_probes, n_batches):
         i_s = probe_sensor_idx[i_p]
+        cache_idx = sensors_cache_start[i_s] + i_p - sensor_probe_start[i_s]
 
         if probe_radii[i_p] <= gs.qd_float(0.0):
-            cache_idx = sensor_cache_start[i_s] + i_p - sensor_probe_start[i_s]
-            output_gt[i_b, cache_idx] = gs.qd_float(0.0)
-            output_measured[i_b, cache_idx] = gs.qd_float(0.0)
+            ground_truth_timeline[i_slot, i_b, cache_idx] = gs.qd_float(0.0)
+            measured_timeline[i_slot, i_b, cache_idx] = gs.qd_float(0.0)
             continue
 
         probe_pos_local = qd.Vector(
             [probe_positions_local[i_p, 0], probe_positions_local[i_p, 1], probe_positions_local[i_p, 2]]
         )
 
-        sensor_link_idx = links_idx[i_s]
+        sensor_link_idx = links_info.links_idx[i_s]
         link_pos = dyn_state.links.pos[sensor_link_idx, i_b]
         link_quat = dyn_state.links.quat[sensor_link_idx, i_b]
 
@@ -751,65 +763,61 @@ def _kernel_contact_depth_probe_bvh(
                 max_penetration_gt = max_penetration_gt_b
                 max_penetration_m = max_penetration_m_b
         max_penetration_m = max_penetration_m * probe_gains[i_b, i_p]
-        cache_idx = sensor_cache_start[i_s] + i_p - sensor_probe_start[i_s]
-        output_gt[i_b, cache_idx] = max_penetration_gt
-        output_measured[i_b, cache_idx] = max_penetration_m
+        ground_truth_timeline[i_slot, i_b, cache_idx] = max_penetration_gt
+        measured_timeline[i_slot, i_b, cache_idx] = max_penetration_m
 
 
 @qd.kernel(fastcache=False)
 def _kernel_kinematic_taxel_bvh(
+    i_slot: int,
+    measured_equals_gt: int,
     probe_sensor_idx: qd.types.ndarray(),
-    links_idx: qd.types.ndarray(),
     env_bvh_idx_a: qd.types.ndarray(),
     env_bvh_idx_b: qd.types.ndarray(),
-    sensor_cache_start: qd.types.ndarray(),
     sensor_probe_start: qd.types.ndarray(),
+    n_probes_per_sensor: qd.types.ndarray(),
     probe_positions_local: qd.types.ndarray(),
     probe_radii: qd.types.ndarray(),
     probe_radii_noise: qd.types.ndarray(),
     probe_gains: qd.types.ndarray(),
-    normal_stiffness: qd.types.ndarray(),
-    normal_damping: qd.types.ndarray(),
-    normal_exponent: qd.types.ndarray(),
-    shear_scalar: qd.types.ndarray(),
-    twist_scalar: qd.types.ndarray(),
-    n_probes_per_sensor: qd.types.ndarray(),
-    sensor_candidate_geom_mask: qd.types.ndarray(),
+    sensor_candidate_geom_mask: qd.Tensor,
     bvh_nodes_a: qd.template(),
     bvh_morton_codes_a: qd.template(),
     bvh_nodes_b: qd.template(),
     bvh_morton_codes_b: qd.template(),
-    output_gt: qd.types.ndarray(),
-    output_measured: qd.types.ndarray(),
+    ground_truth_timeline: qd.Tensor,
+    measured_timeline: qd.Tensor,
     dyn_state: array_class.DynState,
     dyn_info: array_class.DynInfo,
-    measured_equals_gt: int,
+    links_info: array_class.SensorsLinksInfo,
+    sensors_cache_start: qd.Tensor,
+    taxel_info: KinematicTaxelInfo,
     is_split: qd.template(),
 ):
     total_n_probes = probe_positions_local.shape[0]
-    n_batches = output_gt.shape[0]
+    n_batches = ground_truth_timeline.shape[1]
 
     for i_p, i_b in qd.ndrange(total_n_probes, n_batches):
         i_s = probe_sensor_idx[i_p]
         probe_idx_in_sensor = i_p - sensor_probe_start[i_s]
-        cache_start = sensor_cache_start[i_s]
+        cache_start = sensors_cache_start[i_s]
         n_probes = n_probes_per_sensor[i_s]
         force_start = cache_start + probe_idx_in_sensor * 3
         torque_start = cache_start + n_probes * 3 + probe_idx_in_sensor * 3
 
         if probe_radii[i_p] <= gs.qd_float(0.0):
             for j in qd.static(range(3)):
-                output_gt[i_b, force_start + j] = gs.qd_float(0.0)
-                output_gt[i_b, torque_start + j] = gs.qd_float(0.0)
-                output_measured[i_b, force_start + j] = gs.qd_float(0.0)
-                output_measured[i_b, torque_start + j] = gs.qd_float(0.0)
+                ground_truth_timeline[i_slot, i_b, force_start + j] = gs.qd_float(0.0)
+                ground_truth_timeline[i_slot, i_b, torque_start + j] = gs.qd_float(0.0)
+                measured_timeline[i_slot, i_b, force_start + j] = gs.qd_float(0.0)
+                measured_timeline[i_slot, i_b, torque_start + j] = gs.qd_float(0.0)
             continue
 
         probe_pos_local = qd.Vector(
             [probe_positions_local[i_p, 0], probe_positions_local[i_p, 1], probe_positions_local[i_p, 2]]
         )
 
-        sensor_link_idx = links_idx[i_s]
+        sensor_link_idx = links_info.links_idx[i_s]
         link_pos = dyn_state.links.pos[sensor_link_idx, i_b]
         link_quat = dyn_state.links.quat[sensor_link_idx, i_b]
 
@@ -886,21 +894,21 @@ def _kernel_kinematic_taxel_bvh(
             probe_pos,
             probe_pos_local,
             link_quat,
-            normal_stiffness[i_s],
-            normal_damping[i_s],
-            normal_exponent[i_s],
-            shear_scalar[i_s],
-            twist_scalar[i_s],
+            taxel_info.normal_stiffness[i_s],
+            taxel_info.normal_damping[i_s],
+            taxel_info.normal_exponent[i_s],
+            taxel_info.shear_scalar[i_s],
+            taxel_info.twist_scalar[i_s],
             dyn_state,
         )
         for j in qd.static(range(3)):
-            output_gt[i_b, force_start + j] = force_gt[j]
-            output_gt[i_b, torque_start + j] = torque_gt[j]
+            ground_truth_timeline[i_slot, i_b, force_start + j] = force_gt[j]
+            ground_truth_timeline[i_slot, i_b, torque_start + j] = torque_gt[j]
 
         if measured_equals_gt == 1:
             for j in qd.static(range(3)):
-                output_measured[i_b, force_start + j] = force_gt[j]
-                output_measured[i_b, torque_start + j] = torque_gt[j]
+                measured_timeline[i_slot, i_b, force_start + j] = force_gt[j]
+                measured_timeline[i_slot, i_b, torque_start + j] = torque_gt[j]
         else:
             force_m, torque_m = _func_kinematic_spring_damper(
                 i_b,
@@ -911,16 +919,16 @@ def _kernel_kinematic_taxel_bvh(
                 probe_pos,
                 probe_pos_local,
                 link_quat,
-                normal_stiffness[i_s],
-                normal_damping[i_s],
-                normal_exponent[i_s],
-                shear_scalar[i_s],
-                twist_scalar[i_s],
+                taxel_info.normal_stiffness[i_s],
+                taxel_info.normal_damping[i_s],
+                taxel_info.normal_exponent[i_s],
+                taxel_info.shear_scalar[i_s],
+                taxel_info.twist_scalar[i_s],
                 dyn_state,
             )
             for j in qd.static(range(3)):
-                output_measured[i_b, force_start + j] = force_m[j]
-                output_measured[i_b, torque_start + j] = torque_m[j]
+                measured_timeline[i_slot, i_b, force_start + j] = force_m[j]
+                measured_timeline[i_slot, i_b, torque_start + j] = torque_m[j]
 
 
 class ContactDepthProbeSensorArray(
@@ -937,61 +945,48 @@ class ContactDepthProbeSensorArray(
     def _get_return_format(self, options: ContactDepthProbeOptions) -> tuple[int, ...]:
         return np.shape(options.probe_local_pos)[:-1]
 
-    def _get_cache_dtype(self) -> torch.dtype:
-        return gs.tc_float
+    def _get_cache_dtype(self):
+        return gs.qd_float
 
     def _update_current_timestep_data(self, ground_truth_slot_0: torch.Tensor, measured_slot_0: torch.Tensor):
         solver = self.solver
-        ground_truth_slot_0.zero_()
-        measured_slot_0.zero_()
+        state = self.sensors_state
+        i_slot = int(self._measured_timeline.idx)
         if (self.contact_depth_query or "sdf") == "sdf":
             _kernel_build_sensor_geom_idx(
-                self.links_idx,
-                self.filter_links_idx,
-                self.sensor_geoms_idx,
-                self.sensor_n_geoms,
-                solver.collider.collider_state,
+                self.filter_links_idx, solver.collider.collider_state, self.prefilter_state, self.links_info
             )
             _kernel_contact_depth_probe(
+                i_slot,
                 self.probe_sensor_idx,
-                self.links_idx,
-                self.sensors_cache_start,
                 self.sensor_probe_start,
-                self.sensor_geoms_idx,
                 self.probe_positions,
                 self.probe_radii,
                 self.probe_radii_noise,
                 self.probe_gains,
-                self.sensor_n_geoms,
-                ground_truth_slot_0,
-                measured_slot_0,
+                state.ground_truth_timeline,
+                state.measured_timeline,
                 solver.dyn_state,
+                self.prefilter_state,
                 solver.dyn_info,
                 solver.collider.collider_info,
+                self.links_info,
+                self.sensors_cache_start,
             )
         else:
             _kernel_build_sensor_contact_idx(
-                self.links_idx,
-                self.filter_links_idx,
-                self.sensor_contacts_idx,
-                self.sensor_n_contacts,
-                solver.collider.collider_state,
+                self.filter_links_idx, solver.collider.collider_state, self.prefilter_state, self.links_info
             )
             _kernel_build_sensor_candidate_geom_mask(
-                self.links_idx,
-                self.sensor_contacts_idx,
-                self.sensor_n_contacts,
-                self.sensor_candidate_geom_mask,
-                solver.collider.collider_state,
+                self.sensor_candidate_geom_mask, solver.collider.collider_state, self.prefilter_state, self.links_info
             )
             collision_bvh_contexts = self._raycast.collision_bvh_contexts
             entry_a, entry_b = collision_bvh_contexts[0], collision_bvh_contexts[-1]
             _kernel_contact_depth_probe_bvh(
+                i_slot,
                 self.probe_sensor_idx,
-                self.links_idx,
                 entry_a.env_bvh_idx,
                 entry_b.env_bvh_idx,
-                self.sensors_cache_start,
                 self.sensor_probe_start,
                 self.probe_positions,
                 self.probe_radii,
@@ -1002,12 +997,17 @@ class ContactDepthProbeSensorArray(
                 entry_a.bvh.morton_codes,
                 entry_b.bvh.nodes,
                 entry_b.bvh.morton_codes,
-                ground_truth_slot_0,
-                measured_slot_0,
+                state.ground_truth_timeline,
+                state.measured_timeline,
                 solver.dyn_state,
                 solver.dyn_info,
+                self.links_info,
+                self.sensors_cache_start,
                 is_split=entry_b is not entry_a,
             )
+        # The torch work of the step reads the slots the kernels wrote (see SimpleSensorArray)
+        if gs.backend == gs.metal:
+            qd.sync()
 
     def _draw_debug(self, i_s: int, context: "RasterizerContext"):
         def mask(envs_idx):
@@ -1062,11 +1062,11 @@ class ContactProbeSensorArray(ContactDepthProbeSensorArray):
         self.enter_row = torch.repeat_interleave(self.contact_threshold, cache_sizes)
         self.exit_row = torch.repeat_interleave(self.release_threshold, cache_sizes)
 
-    def _get_cache_dtype(self) -> torch.dtype:
-        return gs.tc_bool
+    def _get_cache_dtype(self):
+        return gs.qd_bool
 
-    def _get_intermediate_dtype(self) -> torch.dtype:
-        return gs.tc_float
+    def _get_intermediate_dtype(self):
+        return gs.qd_float
 
     def _post_process(self, tensor: torch.Tensor, timeline: "TensorRingBuffer", *, is_measured: bool) -> torch.Tensor:
         above_enter = tensor > self.enter_row.unsqueeze(0)
@@ -1121,117 +1121,103 @@ class KinematicTaxelSensorArray(
         super().build()
 
         sensors_options = [sensor.options for sensor in self._sensors]
-        self.normal_stiffness = torch.tensor(
-            [sensor_options.normal_stiffness for sensor_options in sensors_options], dtype=gs.tc_float, device=gs.device
-        )
-        self.normal_damping = torch.tensor(
-            [sensor_options.normal_damping for sensor_options in sensors_options], dtype=gs.tc_float, device=gs.device
-        )
-        self.normal_exponent = torch.tensor(
-            [sensor_options.normal_exponent for sensor_options in sensors_options], dtype=gs.tc_float, device=gs.device
-        )
-        self.shear_scalar = torch.tensor(
-            [sensor_options.shear_scalar for sensor_options in sensors_options], dtype=gs.tc_float, device=gs.device
-        )
-        self.twist_scalar = torch.tensor(
-            [sensor_options.twist_scalar for sensor_options in sensors_options], dtype=gs.tc_float, device=gs.device
-        )
+        self.taxel_info = get_kinematic_taxel_info(self.n_sensors)
+        info = self.taxel_info
+        normal_stiffness = qd_to_torch(info.normal_stiffness, copy=False)
+        normal_stiffness[:] = torch.tensor([o.normal_stiffness for o in sensors_options], dtype=gs.tc_float)
+        normal_damping = qd_to_torch(info.normal_damping, copy=False)
+        normal_damping[:] = torch.tensor([o.normal_damping for o in sensors_options], dtype=gs.tc_float)
+        normal_exponent = qd_to_torch(info.normal_exponent, copy=False)
+        normal_exponent[:] = torch.tensor([o.normal_exponent for o in sensors_options], dtype=gs.tc_float)
+        shear_scalar = qd_to_torch(info.shear_scalar, copy=False)
+        shear_scalar[:] = torch.tensor([o.shear_scalar for o in sensors_options], dtype=gs.tc_float)
+        twist_scalar = qd_to_torch(info.twist_scalar, copy=False)
+        twist_scalar[:] = torch.tensor([o.twist_scalar for o in sensors_options], dtype=gs.tc_float)
+
+    @property
+    def data(self) -> Iterator[DataItem]:
+        yield from super().data
+        yield from array_class.iter_data(self.taxel_info, "taxel_info")
 
     def _get_return_format(self, options: KinematicTaxelOptions) -> tuple[tuple[int, ...], ...]:
         shape = (*np.shape(options.probe_local_pos)[:-1], 3)
         return shape, shape
 
-    def _get_cache_dtype(self) -> torch.dtype:
-        return gs.tc_float
+    def _get_cache_dtype(self):
+        return gs.qd_float
 
     def _update_current_timestep_data(self, ground_truth_slot_0: torch.Tensor, measured_slot_0: torch.Tensor):
         solver = self.solver
-        ground_truth_slot_0.zero_()
-        measured_slot_0.zero_()
+        state = self.sensors_state
+        i_slot = int(self._measured_timeline.idx)
         # The measured branch is provably identical to GT (and the kernel can skip recomputing it) when no probe
         # has a noised sensing radius and no probe has a non-unit measured-branch gain.
         measured_equals_gt = int(not self.has_any_probe_radius_noise and not self.has_any_probe_gain)
         if (self.contact_depth_query or "sdf") == "sdf":
             _kernel_build_sensor_geom_idx(
-                self.links_idx,
-                self.filter_links_idx,
-                self.sensor_geoms_idx,
-                self.sensor_n_geoms,
-                solver.collider.collider_state,
+                self.filter_links_idx, solver.collider.collider_state, self.prefilter_state, self.links_info
             )
             _kernel_kinematic_taxel(
+                i_slot,
+                measured_equals_gt,
                 self.probe_sensor_idx,
-                self.links_idx,
-                self.sensors_cache_start,
                 self.sensor_probe_start,
-                self.sensor_geoms_idx,
+                self.n_probes_per_sensor,
                 self.probe_positions,
                 self.probe_radii,
                 self.probe_radii_noise,
                 self.probe_gains,
-                self.normal_stiffness,
-                self.normal_damping,
-                self.normal_exponent,
-                self.shear_scalar,
-                self.twist_scalar,
-                self.n_probes_per_sensor,
-                self.sensor_n_geoms,
-                ground_truth_slot_0,
-                measured_slot_0,
+                state.ground_truth_timeline,
+                state.measured_timeline,
                 solver.dyn_state,
+                self.prefilter_state,
                 solver.dyn_info,
                 solver.rigid_info,
                 solver.collider.collider_info,
+                self.links_info,
+                self.sensors_cache_start,
+                self.taxel_info,
                 solver.collider.collider_config,
-                gs.EPS,
-                measured_equals_gt,
+                eps=gs.EPS,
             )
         else:
             _kernel_build_sensor_contact_idx(
-                self.links_idx,
-                self.filter_links_idx,
-                self.sensor_contacts_idx,
-                self.sensor_n_contacts,
-                solver.collider.collider_state,
+                self.filter_links_idx, solver.collider.collider_state, self.prefilter_state, self.links_info
             )
             _kernel_build_sensor_candidate_geom_mask(
-                self.links_idx,
-                self.sensor_contacts_idx,
-                self.sensor_n_contacts,
-                self.sensor_candidate_geom_mask,
-                solver.collider.collider_state,
+                self.sensor_candidate_geom_mask, solver.collider.collider_state, self.prefilter_state, self.links_info
             )
             collision_bvh_contexts = self._raycast.collision_bvh_contexts
             entry_a, entry_b = collision_bvh_contexts[0], collision_bvh_contexts[-1]
             _kernel_kinematic_taxel_bvh(
+                i_slot,
+                measured_equals_gt,
                 self.probe_sensor_idx,
-                self.links_idx,
                 entry_a.env_bvh_idx,
                 entry_b.env_bvh_idx,
-                self.sensors_cache_start,
                 self.sensor_probe_start,
+                self.n_probes_per_sensor,
                 self.probe_positions,
                 self.probe_radii,
                 self.probe_radii_noise,
                 self.probe_gains,
-                self.normal_stiffness,
-                self.normal_damping,
-                self.normal_exponent,
-                self.shear_scalar,
-                self.twist_scalar,
-                self.n_probes_per_sensor,
                 self.sensor_candidate_geom_mask,
                 entry_a.bvh.nodes,
                 entry_a.bvh.morton_codes,
                 entry_b.bvh.nodes,
                 entry_b.bvh.morton_codes,
-                ground_truth_slot_0,
-                measured_slot_0,
+                state.ground_truth_timeline,
+                state.measured_timeline,
                 solver.dyn_state,
                 solver.dyn_info,
-                measured_equals_gt,
+                self.links_info,
+                self.sensors_cache_start,
+                self.taxel_info,
                 is_split=entry_b is not entry_a,
             )
+        # The torch work of the step reads the slots the kernels wrote (see SimpleSensorArray)
+        if gs.backend == gs.metal:
+            qd.sync()
 
     def _draw_debug(self, i_s: int, context: "RasterizerContext"):
         def mask(envs_idx):
