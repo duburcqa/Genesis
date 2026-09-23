@@ -60,9 +60,11 @@ class _ScratchIdx(IntEnum):
 
 @dataclasses.dataclass(eq=True, kw_only=False, frozen=True)
 class TemperatureGridInfo:
-    """The thermal model of the temperature grid sensors: the material of each link of the scene and the properties of
-    each material (see _PropIdx), the volume of each link when the link temperatures are simulated, and the voxel grid
-    of each sensor in the frame of its link."""
+    """The thermal model of the temperature grid sensors.
+
+    The material of each link of the scene and the properties of each material (see _PropIdx), the volume of each link
+    when the link temperatures are simulated, and the voxel grid of each sensor in the frame of its link.
+    """
 
     kind: ClassVar[DataKind] = DataKind.CONSTANT
 

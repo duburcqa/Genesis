@@ -951,7 +951,7 @@ class SimpleSensorArray(SensorArray[OptionsT, DataT]):
         measured one. A sensor integrating its own state finds the previous step in the ground-truth cache. An override
         fuses both computations in one kernel pass, which writes the slots through ``sensors_state.ground_truth_timeline``
         and ``sensors_state.measured_timeline`` at the slot ``int(self._measured_timeline.idx)``, and calls
-        ``qd.sync()`` on Metal after its kernels, since the torch work of the step reads what they wrote.
+        ``qd.sync()`` on Metal after its kernels. The torch work of the step reads what they wrote.
 
         Parameters
         ----------
