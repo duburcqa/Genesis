@@ -3,7 +3,7 @@ import torch
 from genesis.options.sensors import DepthCamera as DepthCameraOptions
 
 from .base_sensor import Sensor
-from .raycaster import RaycasterReturnType, RaycasterSensor, RaycasterSensorArray
+from .raycaster import RaycasterSensor, RaycasterSensorArray
 
 
 class DepthCameraSensor(RaycasterSensor, Sensor[DepthCameraOptions, RaycasterSensorArray]):
@@ -13,7 +13,7 @@ class DepthCameraSensor(RaycasterSensor, Sensor[DepthCameraOptions, RaycasterSen
     def _image_shape(self) -> tuple[int, ...]:
         sim = self._array._sim
         batch_shape = (sim._B,) if sim.n_envs > 0 else ()
-        return (*batch_shape, self._options.pattern.height, self._options.pattern.width)
+        return (*batch_shape, self.options.pattern.height, self.options.pattern.width)
 
     def read_image(self) -> torch.Tensor:
         """

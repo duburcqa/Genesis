@@ -1,3 +1,6 @@
+import dataclasses
+from typing import ClassVar
+
 import quadrants as qd
 
 import genesis as gs
@@ -5,6 +8,61 @@ import genesis.utils.array_class as array_class
 import genesis.utils.geom as gu
 from genesis.engine.bvh import STACK_SIZE
 from genesis.engine.solvers.rigid.rigid_solver import func_update_all_verts
+from genesis.utils.array_class import V, DataKind
+
+
+@dataclasses.dataclass(eq=True, kw_only=False, frozen=True)
+class RaycasterInfo:
+    """The rays of every raycaster of one type in the frame of its link, its mounting offset folded in, and the cast
+    parameters and cache layout of each sensor (see kernel_cast_rays)."""
+
+    kind: ClassVar[DataKind] = DataKind.CONSTANT
+
+    # The sensor each ray belongs to
+    points_to_sensor_idx: qd.Tensor
+    ray_starts: qd.Tensor
+    ray_dirs: qd.Tensor
+    max_ranges: qd.Tensor
+    no_hit_values: qd.Tensor
+    return_world_frame: qd.Tensor
+    # Boundaries of the per-sensor spans in the flat cache and in the flat ray list, one more than the sensors, so
+    # sensors of different sizes (a points lidar beside a distances-only depth camera) pack without gaps or overlap
+    cache_offsets: qd.Tensor
+    point_offsets: qd.Tensor
+    point_counts: qd.Tensor
+    return_points: qd.Tensor
+
+
+def get_raycaster_info(n_sensors, n_points):
+    return RaycasterInfo(
+        points_to_sensor_idx=V(dtype=gs.qd_int, shape=(n_points,)),
+        ray_starts=V(dtype=gs.qd_vec3, shape=(n_points,)),
+        ray_dirs=V(dtype=gs.qd_vec3, shape=(n_points,)),
+        max_ranges=V(dtype=gs.qd_float, shape=(n_sensors,)),
+        no_hit_values=V(dtype=gs.qd_float, shape=(n_sensors,)),
+        return_world_frame=V(dtype=gs.qd_bool, shape=(n_sensors,)),
+        cache_offsets=V(dtype=gs.qd_int, shape=(n_sensors + 1,)),
+        point_offsets=V(dtype=gs.qd_int, shape=(n_sensors,)),
+        point_counts=V(dtype=gs.qd_int, shape=(n_sensors,)),
+        return_points=V(dtype=gs.qd_bool, shape=(n_sensors,)),
+    )
+
+
+@dataclasses.dataclass(eq=True, kw_only=False, frozen=True)
+class RaycasterScratch:
+    """The world pose of the link of each raycaster per environment, gathered before every cast."""
+
+    kind: ClassVar[DataKind] = DataKind.SCRATCH
+
+    links_pos: qd.Tensor
+    links_quat: qd.Tensor
+
+
+def get_raycaster_scratch(_B, n_sensors):
+    return RaycasterScratch(
+        links_pos=V(dtype=gs.qd_vec3, shape=(_B, n_sensors)),
+        links_quat=V(dtype=gs.qd_vec4, shape=(_B, n_sensors)),
+    )
 
 
 # FIXME: get_triangle_vertices/bvh_ray_cast/update_aabbs duplicate their visual counterparts below. The two paths
@@ -710,11 +768,8 @@ def write_ray_hit(
     ray_start_world,
     ray_direction_world,
     ray_dir_local,
-    is_world_frame: qd.types.ndarray(ndim=1),
-    max_ranges: qd.types.ndarray(ndim=1),
-    no_hit_values: qd.types.ndarray(ndim=1),
-    sensor_return_points: qd.types.ndarray(ndim=1),
-    output_hits: qd.types.ndarray(ndim=2),
+    output_hits: qd.Tensor,
+    raycaster_info: RaycasterInfo,
     eps: float,
     is_merge: qd.template(),
     is_last: qd.template(),
@@ -729,14 +784,14 @@ def write_ray_hit(
     with ``max_range`` - a hit is always strictly below it, so a hit wins every distance comparison - and
     ``no_hit_value`` is stamped only by the final pass, over any slot still holding that sentinel.
 
-    `sensor_return_points[i_s]` gates the hit-point writes; a distances-only sensor skips them.
+    `raycaster_info.return_points[i_s]` gates the hit-point writes; a distances-only sensor skips them.
     """
     if hit_face >= 0 and (not is_merge or hit_distance < output_hits[i_b, i_p_dist]):
         output_hits[i_b, i_p_dist] = hit_distance
 
-        if sensor_return_points[i_s]:
+        if raycaster_info.return_points[i_s]:
             hit_point = qd.math.vec3(0.0, 0.0, 0.0)
-            if is_world_frame[i_s]:
+            if raycaster_info.return_world_frame[i_s]:
                 hit_point = ray_start_world + hit_distance * ray_direction_world
             else:
                 # Local frame output along provided local ray direction
@@ -748,40 +803,30 @@ def write_ray_hit(
     elif not is_merge:
         # First-pass miss: zero the point and seed the distance - no_hit_value if this pass is also the last (single
         # BVH), else the max_range sentinel so a later pass's hit wins.
-        if sensor_return_points[i_s]:
+        if raycaster_info.return_points[i_s]:
             output_hits[i_b, i_p_offset + i_p_sensor * 3 + 0] = 0.0
             output_hits[i_b, i_p_offset + i_p_sensor * 3 + 1] = 0.0
             output_hits[i_b, i_p_offset + i_p_sensor * 3 + 2] = 0.0
         if is_last:
-            output_hits[i_b, i_p_dist] = no_hit_values[i_s]
+            output_hits[i_b, i_p_dist] = raycaster_info.no_hit_values[i_s]
         else:
-            output_hits[i_b, i_p_dist] = max_ranges[i_s]
+            output_hits[i_b, i_p_dist] = raycaster_info.max_ranges[i_s]
     elif is_last:
         # Final-pass miss: a slot still at the sentinel means every pass missed, so stamp no_hit_value.
-        if output_hits[i_b, i_p_dist] >= max_ranges[i_s]:
-            output_hits[i_b, i_p_dist] = no_hit_values[i_s]
+        if output_hits[i_b, i_p_dist] >= raycaster_info.max_ranges[i_s]:
+            output_hits[i_b, i_p_dist] = raycaster_info.no_hit_values[i_s]
 
 
 @qd.kernel
 def kernel_cast_rays(
-    points_to_sensor_idx: qd.types.ndarray(ndim=1),  # [n_points]
     env_bvh_idx: qd.types.ndarray(ndim=1),  # [n_env] - BVH tree slot each env casts against
     bvh_nodes: qd.template(),
     bvh_morton_codes: qd.template(),  # maps sorted leaves to original triangle indices
-    links_pos: qd.types.ndarray(ndim=3),  # [n_env, n_sensors, 3]
-    links_quat: qd.types.ndarray(ndim=3),  # [n_env, n_sensors, 4]
-    ray_starts: qd.types.ndarray(ndim=2),  # [n_points, 3]
-    ray_directions: qd.types.ndarray(ndim=2),  # [n_points, 3]
-    max_ranges: qd.types.ndarray(ndim=1),  # [n_sensors]
-    no_hit_values: qd.types.ndarray(ndim=1),  # [n_sensors]
-    is_world_frame: qd.types.ndarray(ndim=1),  # [n_sensors]
-    sensor_cache_offsets: qd.types.ndarray(ndim=1),  # [n_sensors] - cache start index for each sensor
-    sensor_point_offsets: qd.types.ndarray(ndim=1),  # [n_sensors] - point start index for each sensor
-    sensor_point_counts: qd.types.ndarray(ndim=1),  # [n_sensors] - number of points for each sensor
-    sensor_return_points: qd.types.ndarray(ndim=1),  # [n_sensors] - True to store hit points, False for distances-only
-    output_hits: qd.types.ndarray(ndim=2),  # [n_env, total_cache_size]
+    output_hits: qd.Tensor,  # [n_env, total_cache_size]
     dyn_state: array_class.DynState,
+    raycaster_scratch: RaycasterScratch,
     dyn_info: array_class.DynInfo,
+    raycaster_info: RaycasterInfo,
     eps: float,
     is_merge: qd.template(),
     is_last: qd.template(),
@@ -792,13 +837,13 @@ def kernel_cast_rays(
     See write_ray_hit for `is_merge` / `is_last` semantics. The result `output_hits` is a 2D array of shape
     (n_env, total_cache_size) where in the second dimension each sensor's data is stored as [sensor_points
     (n_points * 3), sensor_ranges (n_points)], the point block being present only for sensors with
-    sensor_return_points set.
+    `raycaster_info.return_points` set.
 
     env_bvh_idx routes each env to the BVH tree slot it casts against: identity for per-env trees, all-zero for one
     shared tree, group ids for a grouped static BVH (N distinct geometries, N <= n_env). is_env_major is a
     compile-time flag selecting the thread -> (ray, env) mapping matching that tree layout.
     """
-    n_points = ray_starts.shape[0]
+    n_points = raycaster_info.ray_starts.shape[0]
     n_envs = output_hits.shape[0]
     # One flat parallel loop whose thread -> (ray, env) split is chosen at compile time from is_env_major:
     #  - env-major (one tree serves several envs): env is the fastest-varying index, so a warp spans consecutive
@@ -812,17 +857,15 @@ def kernel_cast_rays(
             i_b = i_flat // n_points
             i_p = i_flat % n_points
 
-        i_s = points_to_sensor_idx[i_p]
+        i_s = raycaster_info.points_to_sensor_idx[i_p]
 
-        link_pos = qd.math.vec3(links_pos[i_b, i_s, 0], links_pos[i_b, i_s, 1], links_pos[i_b, i_s, 2])
-        link_quat = qd.math.vec4(
-            links_quat[i_b, i_s, 0], links_quat[i_b, i_s, 1], links_quat[i_b, i_s, 2], links_quat[i_b, i_s, 3]
-        )
+        link_pos = raycaster_scratch.links_pos[i_b, i_s]
+        link_quat = raycaster_scratch.links_quat[i_b, i_s]
 
-        ray_start_local = qd.math.vec3(ray_starts[i_p, 0], ray_starts[i_p, 1], ray_starts[i_p, 2])
+        ray_start_local = raycaster_info.ray_starts[i_p]
         ray_start_world = gu.qd_transform_by_trans_quat(ray_start_local, link_pos, link_quat)
 
-        ray_dir_local = qd.math.vec3(ray_directions[i_p, 0], ray_directions[i_p, 1], ray_directions[i_p, 2])
+        ray_dir_local = raycaster_info.ray_dirs[i_p]
         ray_direction_world = gu.qd_normalize(gu.qd_transform_by_quat(ray_dir_local, link_quat), eps)
 
         hit_face, hit_distance, _hit_normal = bvh_ray_cast(
@@ -830,7 +873,7 @@ def kernel_cast_rays(
             i_b,
             ray_start_world,
             ray_direction_world,
-            max_ranges[i_s],
+            raycaster_info.max_ranges[i_s],
             bvh_nodes,
             bvh_morton_codes,
             dyn_state,
@@ -838,12 +881,12 @@ def kernel_cast_rays(
             eps,
         )
 
-        i_p_sensor = i_p - sensor_point_offsets[i_s]
-        i_p_offset = sensor_cache_offsets[i_s]
+        i_p_sensor = i_p - raycaster_info.point_offsets[i_s]
+        i_p_offset = raycaster_info.cache_offsets[i_s]
         # Distances follow the point block (num_rays*3) when points are stored, else start at the block front.
         i_p_dist = i_p_offset + i_p_sensor
-        if sensor_return_points[i_s]:
-            i_p_dist += sensor_point_counts[i_s] * 3
+        if raycaster_info.return_points[i_s]:
+            i_p_dist += raycaster_info.point_counts[i_s] * 3
         write_ray_hit(
             i_b,
             i_s,
@@ -855,37 +898,24 @@ def kernel_cast_rays(
             ray_start_world,
             ray_direction_world,
             ray_dir_local,
-            is_world_frame,
-            max_ranges,
-            no_hit_values,
-            sensor_return_points,
-            output_hits,
-            eps,
-            is_merge,
-            is_last,
+            output_hits=output_hits,
+            raycaster_info=raycaster_info,
+            eps=eps,
+            is_merge=is_merge,
+            is_last=is_last,
         )
 
 
 @qd.kernel
 def kernel_cast_rays_visual(
-    points_to_sensor_idx: qd.types.ndarray(ndim=1),
     env_bvh_idx: qd.types.ndarray(ndim=1),
     bvh_nodes: qd.template(),
     bvh_morton_codes: qd.template(),
-    links_pos: qd.types.ndarray(ndim=3),
-    links_quat: qd.types.ndarray(ndim=3),
-    ray_starts: qd.types.ndarray(ndim=2),
-    ray_directions: qd.types.ndarray(ndim=2),
-    max_ranges: qd.types.ndarray(ndim=1),
-    no_hit_values: qd.types.ndarray(ndim=1),
-    is_world_frame: qd.types.ndarray(ndim=1),
-    sensor_cache_offsets: qd.types.ndarray(ndim=1),
-    sensor_point_offsets: qd.types.ndarray(ndim=1),
-    sensor_point_counts: qd.types.ndarray(ndim=1),
-    sensor_return_points: qd.types.ndarray(ndim=1),
-    output_hits: qd.types.ndarray(ndim=2),
+    output_hits: qd.Tensor,
     dyn_state: array_class.DynState,
+    raycaster_scratch: RaycasterScratch,
     dyn_info: array_class.DynInfo,
+    raycaster_info: RaycasterInfo,
     eps: float,
     is_merge: qd.template(),
     is_last: qd.template(),
@@ -895,7 +925,7 @@ def kernel_cast_rays_visual(
 
     See kernel_cast_rays for env_bvh_idx, is_env_major and the thread mapping.
     """
-    n_points = ray_starts.shape[0]
+    n_points = raycaster_info.ray_starts.shape[0]
     n_envs = output_hits.shape[0]
     for i_flat in range(n_points * n_envs):
         i_p = i_flat // n_envs
@@ -904,17 +934,15 @@ def kernel_cast_rays_visual(
             i_b = i_flat // n_points
             i_p = i_flat % n_points
 
-        i_s = points_to_sensor_idx[i_p]
+        i_s = raycaster_info.points_to_sensor_idx[i_p]
 
-        link_pos = qd.math.vec3(links_pos[i_b, i_s, 0], links_pos[i_b, i_s, 1], links_pos[i_b, i_s, 2])
-        link_quat = qd.math.vec4(
-            links_quat[i_b, i_s, 0], links_quat[i_b, i_s, 1], links_quat[i_b, i_s, 2], links_quat[i_b, i_s, 3]
-        )
+        link_pos = raycaster_scratch.links_pos[i_b, i_s]
+        link_quat = raycaster_scratch.links_quat[i_b, i_s]
 
-        ray_start_local = qd.math.vec3(ray_starts[i_p, 0], ray_starts[i_p, 1], ray_starts[i_p, 2])
+        ray_start_local = raycaster_info.ray_starts[i_p]
         ray_start_world = gu.qd_transform_by_trans_quat(ray_start_local, link_pos, link_quat)
 
-        ray_dir_local = qd.math.vec3(ray_directions[i_p, 0], ray_directions[i_p, 1], ray_directions[i_p, 2])
+        ray_dir_local = raycaster_info.ray_dirs[i_p]
         ray_direction_world = gu.qd_normalize(gu.qd_transform_by_quat(ray_dir_local, link_quat), eps)
 
         hit_face, hit_distance, _hit_normal = bvh_ray_cast_visual(
@@ -922,7 +950,7 @@ def kernel_cast_rays_visual(
             i_b,
             ray_start_world,
             ray_direction_world,
-            max_ranges[i_s],
+            raycaster_info.max_ranges[i_s],
             bvh_nodes,
             bvh_morton_codes,
             dyn_state,
@@ -930,12 +958,12 @@ def kernel_cast_rays_visual(
             eps,
         )
 
-        i_p_sensor = i_p - sensor_point_offsets[i_s]
-        i_p_offset = sensor_cache_offsets[i_s]
+        i_p_sensor = i_p - raycaster_info.point_offsets[i_s]
+        i_p_offset = raycaster_info.cache_offsets[i_s]
         # Distances follow the point block (num_rays*3) when points are stored, else start at the block front.
         i_p_dist = i_p_offset + i_p_sensor
-        if sensor_return_points[i_s]:
-            i_p_dist += sensor_point_counts[i_s] * 3
+        if raycaster_info.return_points[i_s]:
+            i_p_dist += raycaster_info.point_counts[i_s] * 3
         write_ray_hit(
             i_b,
             i_s,
@@ -947,12 +975,9 @@ def kernel_cast_rays_visual(
             ray_start_world,
             ray_direction_world,
             ray_dir_local,
-            is_world_frame,
-            max_ranges,
-            no_hit_values,
-            sensor_return_points,
-            output_hits,
-            eps,
-            is_merge,
-            is_last,
+            output_hits=output_hits,
+            raycaster_info=raycaster_info,
+            eps=eps,
+            is_merge=is_merge,
+            is_last=is_last,
         )

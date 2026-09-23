@@ -144,7 +144,11 @@ def _read_frame(sim: "Simulator", kinds: frozenset[DataKind]) -> np.ndarray:
         for flag in (solver.is_forward_pos_updated, solver.is_forward_vel_updated)
     ]
     if gs.use_zerocopy:
-        parts = [qd_to_torch(value).contiguous().reshape(-1).view(torch.uint8) for _, value, _ in sim.data(kinds)]
+        # A host-resident array (a ring cursor) joins the device parts before the concatenation
+        parts = [
+            qd_to_torch(value).to(device=gs.device).contiguous().reshape(-1).view(torch.uint8)
+            for _, value, _ in sim.data(kinds)
+        ]
         parts.append(sim.steps.reshape(-1).view(torch.uint8))
         parts.append(torch.tensor(flags, dtype=torch.uint8, device=gs.device))
         return tensor_to_array(torch.cat(parts))

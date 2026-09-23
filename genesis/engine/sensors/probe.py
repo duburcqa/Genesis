@@ -1,20 +1,61 @@
+import dataclasses
 import itertools
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, Callable, ClassVar
 
 import numpy as np
-import quadrants as qd
 import torch
 
+import quadrants as qd
+
 import genesis as gs
+import genesis.utils.array_class as array_class
 import genesis.utils.geom as gu
 from genesis.options.sensors.options import ProbesWithNormalSensorOptionsMixin
 from genesis.options.sensors.tactile import TactileProbeSensorOptionsMixin
-from genesis.utils.misc import assign_indexed_tensor, indices_to_mask, tensor_to_array
+from genesis.utils.array_class import V, DataItem, DataKind, maybe_shape, of_kind
+from genesis.utils.misc import assign_indexed_tensor, indices_to_mask, qd_to_torch, tensor_to_array
 
 from .tactile_shared import normalize_grid_probe_layout
 
 if TYPE_CHECKING:
+    from genesis.engine.states import SolverCheckpoint
     from genesis.vis.rasterizer_context import RasterizerContext
+
+
+@dataclasses.dataclass(eq=True, kw_only=False, frozen=True)
+class ProbesInfo:
+    """The per-probe tables of one probe sensor type the kernels read, the probes of every sensor laid one sensor after
+    the other.
+
+    The sensor of each probe, the first probe and the probe count of each sensor, and per probe its link-local position,
+    outward normal (shaped () for a type carrying none), nominal sensing radius and radius noise, plus the gain of each
+    probe per environment.
+    """
+
+    kind: ClassVar[DataKind] = DataKind.INFO
+
+    sensor_idx: qd.Tensor = of_kind(DataKind.CONSTANT)
+    sensor_probe_start: qd.Tensor = of_kind(DataKind.CONSTANT)
+    n_probes_per_sensor: qd.Tensor = of_kind(DataKind.CONSTANT)
+    positions: qd.Tensor = of_kind(DataKind.CONSTANT)
+    local_normals: qd.Tensor = of_kind(DataKind.CONSTANT)
+    radii: qd.Tensor = of_kind(DataKind.CONSTANT)
+    radii_noise: qd.Tensor = of_kind(DataKind.CONSTANT)
+    gains: qd.Tensor
+
+
+def get_probes_info(_B, n_sensors, n_probes, has_normals):
+    return ProbesInfo(
+        sensor_idx=V(dtype=gs.qd_int, shape=(n_probes,)),
+        sensor_probe_start=V(dtype=gs.qd_int, shape=(n_sensors,)),
+        n_probes_per_sensor=V(dtype=gs.qd_int, shape=(n_sensors,)),
+        positions=V(dtype=gs.qd_vec3, shape=(n_probes,)),
+        local_normals=V(dtype=gs.qd_vec3, shape=maybe_shape((n_probes,), has_normals)),
+        radii=V(dtype=gs.qd_float, shape=(n_probes,)),
+        radii_noise=V(dtype=gs.qd_float, shape=(n_probes,)),
+        gains=V(dtype=gs.qd_float, shape=(_B, n_probes)),
+    )
 
 
 @qd.func
@@ -42,12 +83,15 @@ class ProbeSensorArrayMixin:
 
     The probes of every sensor are laid one sensor after the other; ``sensor_probe_start`` gives the first row of each
     sensor. The per-probe parameters of the tactile options (gain, resample range, dead taxels) take their neutral value
-    for the sensors whose options do not carry them.
+    for the sensors whose options do not carry them. The tables the kernels read live in `probes_info` (see ProbesInfo),
+    and the torch code reads them through views bound under the table names.
     """
 
     # How many channel groups a sensor's cache columns hold, in the (group, probe, component) order, for the mapping
     # of the cache columns back to their probe (see cache_col_probe_idx in build)
     _taxel_channel_groups: ClassVar[int] = 1
+    # Whether the probes carry a per-probe outward normal (see ProbesWithNormalSensorArrayMixin)
+    _has_probe_normals: ClassVar[bool] = False
 
     def build(self):
         super().build()
@@ -73,14 +117,23 @@ class ProbeSensorArrayMixin:
         n_probes = [pos.shape[0] for pos in self._sensors_probe_local_pos]
         self.n_probes = n_probes
         self.total_n_probes = sum(n_probes)
-        self.n_probes_per_sensor = torch.tensor(n_probes, dtype=gs.tc_int, device=gs.device)
         self.probe_starts = list(itertools.accumulate(n_probes, initial=0))[:-1]
-        self.sensor_probe_start = torch.tensor(self.probe_starts, dtype=gs.tc_int, device=gs.device)
-        self.probe_sensor_idx = torch.repeat_interleave(
+        self.probes_info = get_probes_info(_B, self.n_sensors, self.total_n_probes, self._has_probe_normals)
+        info = self.probes_info
+        self.n_probes_per_sensor = qd_to_torch(info.n_probes_per_sensor, copy=False)
+        self.n_probes_per_sensor[:] = torch.tensor(n_probes, dtype=gs.tc_int, device=gs.device)
+        self.sensor_probe_start = qd_to_torch(info.sensor_probe_start, copy=False)
+        self.sensor_probe_start[:] = torch.tensor(self.probe_starts, dtype=gs.tc_int, device=gs.device)
+        self.probe_sensor_idx = qd_to_torch(info.sensor_idx, copy=False)
+        self.probe_sensor_idx[:] = torch.repeat_interleave(
             torch.arange(len(sensors_options), dtype=gs.tc_int, device=gs.device), self.n_probes_per_sensor
         )
-        self.probe_positions = torch.cat(self._sensors_probe_local_pos)
-        self.probe_radii = torch.cat(
+        self.probe_positions = qd_to_torch(info.positions, copy=False)
+        self.probe_positions[:] = torch.cat(self._sensors_probe_local_pos)
+        if self._has_probe_normals:
+            self.probe_local_normal = qd_to_torch(info.local_normals, copy=False)
+        self.probe_radii = qd_to_torch(info.radii, copy=False)
+        self.probe_radii[:] = torch.cat(
             [
                 torch.full((n,), sensor_options.probe_radius, dtype=gs.tc_float, device=gs.device)
                 if isinstance(sensor_options.probe_radius, float)
@@ -107,7 +160,8 @@ class ProbeSensorArrayMixin:
                 for gain, n in zip(gains, n_probes)
             ]
         )
-        self.probe_gains = torch.stack([probe_gains] * _B)
+        self.probe_gains = qd_to_torch(info.gains, copy=False)
+        self.probe_gains[:] = probe_gains
         resample_ranges = [
             sensor_options.probe_gain_resample_range if is_tactile_sensor else None
             for sensor_options, is_tactile_sensor in zip(sensors_options, sensors_is_tactile)
@@ -142,16 +196,18 @@ class ProbeSensorArrayMixin:
             dtype=gs.tc_float,
             device=gs.device,
         )
-        # One contiguous row per parameter, as the kernels take them
+        # One contiguous row per parameter
         probes_params = torch.repeat_interleave(sensors_params, self.n_probes_per_sensor, dim=0).T.contiguous()
         (
-            self.probe_radii_noise,
+            probe_radii_noise,
             self.probe_gain_resample_low,
             self.probe_gain_resample_high,
             self.dead_taxel_probability,
             self.dead_taxel_value_low,
             self.dead_taxel_value_high,
         ) = probes_params.unbind(dim=0)
+        self.probe_radii_noise = qd_to_torch(info.radii_noise, copy=False)
+        self.probe_radii_noise[:] = probe_radii_noise
 
         # The probe of each cache column: a sensor's columns are ordered (group, probe, component), so the probe axis
         # is a strided arange repeated per component and tiled over the groups
@@ -194,6 +250,18 @@ class ProbeSensorArrayMixin:
             self.dead_taxel_values[envs_idx] = uniforms * (high - low) + low
             # The per-cache-column broadcast is stale until the next `_apply_hardware_imperfections` rebuilds it.
             self.has_stale_dead_columns = True
+
+    @property
+    def data(self) -> Iterator[DataItem]:
+        yield from super().data
+        yield from array_class.iter_data(self.probes_info, "probes_info")
+        yield DataItem("dead_taxel_mask", self.dead_taxel_mask, DataKind.STATE)
+        yield DataItem("dead_taxel_values", self.dead_taxel_values, DataKind.STATE)
+
+    def __setstate__(self, state: "SolverCheckpoint") -> None:
+        super().__setstate__(state)
+        # The per-cache-column broadcast of the dead state follows the state written back
+        self.has_stale_dead_columns = True
 
     def _probe_slice(self, i_s: int) -> slice:
         """The rows of sensor ``i_s`` in the fused per-probe tables."""
@@ -376,6 +444,8 @@ class ProbeSensorArrayMixin:
 class ProbesWithNormalSensorArrayMixin(ProbeSensorArrayMixin):
     """Array of probe sensors whose probes also carry a per-probe outward normal in link-local frame."""
 
+    _has_probe_normals: ClassVar[bool] = True
+
     def build(self):
         super().build()
 
@@ -386,7 +456,7 @@ class ProbesWithNormalSensorArrayMixin(ProbeSensorArrayMixin):
                 normals.append(raw_normal.expand(n_probes, 3).contiguous())
             else:
                 normals.append(raw_normal.reshape(n_probes, 3).contiguous())
-        self.probe_local_normal = torch.cat(normals)
+        self.probe_local_normal[:] = torch.cat(normals)
 
 
 class ProbeSensorMixin:

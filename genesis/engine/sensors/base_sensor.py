@@ -7,6 +7,7 @@ import torch
 
 import quadrants as qd
 import typing_extensions
+from quadrants.lang.util import to_pytorch_type
 
 import genesis as gs
 import genesis.utils.array_class as array_class
@@ -227,10 +228,10 @@ class SensorArray(RBC, Generic[OptionsT, DataT]):
     SharedSensorContext); SensorManager constructs the context on the first request and refreshes it before the arrays
     step.
 
-    The tables and caches of the type are quadrants tensors packed in the structs of array_class (`sensors_info`,
-    `sensors_state`, ...), which the kernels take whole and `data` yields for the checkpoints and trajectories of the
-    scene. The per-step torch work runs on zero-copy views of them, bound once in `build` under the attribute names
-    the tables go by, so a build without zero-copy is refused.
+    What the kernels of the type read or write is a quadrants tensor, packed in the structs of array_class
+    (`sensors_state`, `links_info`) the kernels take whole, with a zero-copy view bound once in `build` under the
+    attribute name the torch work goes by, so a build without zero-copy is refused. What torch alone touches is a
+    torch tensor. `data` yields both for the checkpoints and trajectories of the scene.
 
     Every attribute is created in `build`. The constructor holds only what `destroy` releases after an aborted build.
     """
@@ -456,18 +457,16 @@ class SensorArray(RBC, Generic[OptionsT, DataT]):
                 "Sensors need zero-copy views between quadrants and torch, which this backend or GS_ENABLE_ZEROCOPY=0 "
                 "rules out."
             )
-        # The per-sensor tables of the type, and the read delay of each sensor in steps and its jitter, per
-        # environment for the setters
+        # The first column of each sensor, for the kernels (the Python list serves the reads)
+        self.sensors_cache_start = array_class.V(dtype=gs.qd_int, shape=(self.n_sensors,))
+        self.sensors_cache_start.from_numpy(np.array(self._sensors_cache_offset, dtype=gs.np_int))
+
+        # The read delay of each sensor in steps and its jitter, per environment for the setters
         self._dt = self._sim.dt
         delays_ts = [round(sensor.options.delay / self._dt) for sensor in self._sensors]
         jitters_ts = [sensor.options.jitter / self._dt for sensor in self._sensors]
-        self.sensors_info = array_class.get_sensors_info(_B, self.n_sensors)
-        self.sensors_cache_start = qd_to_torch(self.sensors_info.cache_start, copy=False)
-        self.sensors_cache_start[:] = torch.tensor(self._sensors_cache_offset, dtype=gs.tc_int, device=gs.device)
-        self.delays_ts = qd_to_torch(self.sensors_info.delays_ts, copy=False)
-        self.delays_ts[:] = torch.tensor(delays_ts, dtype=gs.tc_int, device=gs.device)
-        self.jitter_ts = qd_to_torch(self.sensors_info.jitter_ts, copy=False)
-        self.jitter_ts[:] = torch.tensor(jitters_ts, dtype=gs.tc_float, device=gs.device)
+        self.delays_ts = torch.stack([torch.as_tensor(delays_ts, dtype=gs.tc_int, device=gs.device)] * _B)
+        self.jitter_ts = torch.stack([torch.as_tensor(jitters_ts, dtype=gs.tc_float, device=gs.device)] * _B)
         # Python flags gating the per-step delay sampling without a GPU sync. Latched True by `set_jitter`.
         self.has_any_delay = any(delay_ts > 0 for delay_ts in delays_ts)
         self.has_any_jitter = any(sensor.options.jitter > gs.EPS for sensor in self._sensors)
@@ -481,46 +480,38 @@ class SensorArray(RBC, Generic[OptionsT, DataT]):
         if not self.uses_ring_pipeline:
             return
 
+        # The kernels of the type write the ground truth of the step and the slots of the paired ground truth (GT) and
+        # measured timeline rings (post-transform, PRE-hardware-imperfections data), which share one rotation index so
+        # a single `rotate()` per step advances both
+        intermediate_dtype = self._get_intermediate_dtype()
+        return_dtype = to_pytorch_type(self._get_cache_dtype())
+        cache_shape = (_B, self.n_cols)
+        self.sensors_state = array_class.get_sensors_state(_B, self.n_cols, max(2, max_history), intermediate_dtype)
+        self._ground_truth_cache = qd_to_torch(self.sensors_state.ground_truth_cache, copy=False)
+        self._measured_timeline = TensorRingBuffer(qd_to_torch(self.sensors_state.measured_timeline, copy=False))
+        self._ground_truth_timeline = TensorRingBuffer(
+            qd_to_torch(self.sensors_state.ground_truth_timeline, copy=False), idx=self._measured_timeline.idx
+        )
+        # The measured value of the step in intermediate space, after the hardware imperfections
+        self._intermediate_cache = torch.zeros_like(self._ground_truth_cache)
         # The return-space rings (post-everything, pre-delay-sample) exist when a delay, a history or a projection
         # asks for them; `step` then writes the post-everything snapshot to slot 0 and samples the delay from there.
         # Otherwise the return caches alias the working buffers, whose per-step write is directly visible to `read`.
         is_post_process_overridden = type(self)._post_process is not SensorArray._post_process
-        has_return_rings = delay_depth > 1 or max_history > 0 or is_post_process_overridden
-        n_return_timeline = max(delay_depth, max_history, 2 if is_post_process_overridden else 1)
-        self.sensors_state = array_class.get_sensors_state(
-            _B,
-            self.n_cols,
-            max(2, max_history),
-            n_return_timeline if has_return_rings else 0,
-            self._get_intermediate_dtype(),
-            self._get_cache_dtype(),
-        )
-        state = self.sensors_state
-        # The working buffers: the ground truth and the measured value of the step, in intermediate space
-        self._ground_truth_cache = qd_to_torch(state.ground_truth_cache, copy=False)
-        self._intermediate_cache = qd_to_torch(state.intermediate_cache, copy=False)
-        # The paired ground truth (GT) and measured timeline rings (post-transform, PRE-hardware-imperfections data)
-        # share one rotation index so a single `rotate()` per step advances both. The host cursor of each ring pair is
-        # mirrored into its array by `data` (see TensorRingBuffer).
-        self._measured_timeline = TensorRingBuffer(qd_to_torch(state.measured_timeline, copy=False))
-        self._ground_truth_timeline = TensorRingBuffer(
-            qd_to_torch(state.ground_truth_timeline, copy=False), idx=self._measured_timeline.idx
-        )
-        self._timeline_cursor = qd_to_torch(state.timeline_cursor, copy=False)
-        if has_return_rings:
+        if delay_depth > 1 or max_history > 0 or is_post_process_overridden:
+            ring_n = max(delay_depth, max_history, 2 if is_post_process_overridden else 1)
             self._ground_truth_return_timeline = TensorRingBuffer(
-                qd_to_torch(state.ground_truth_return_timeline, copy=False)
+                torch.zeros((ring_n, *cache_shape), dtype=return_dtype, device=gs.device)
             )
             self._measured_return_timeline = TensorRingBuffer(
-                qd_to_torch(state.measured_return_timeline, copy=False), idx=self._ground_truth_return_timeline.idx
+                torch.zeros((ring_n, *cache_shape), dtype=return_dtype, device=gs.device),
+                idx=self._ground_truth_return_timeline.idx,
             )
-            self._return_timeline_cursor = qd_to_torch(state.return_timeline_cursor, copy=False)
-            self._return_cache = qd_to_torch(state.return_cache, copy=False)
-            self._ground_truth_return_cache = qd_to_torch(state.ground_truth_return_cache, copy=False)
+            self._return_cache = torch.zeros(cache_shape, dtype=return_dtype, device=gs.device)
+            self._ground_truth_return_cache = torch.zeros(cache_shape, dtype=return_dtype, device=gs.device)
         else:
             self._ground_truth_return_timeline = None
             self._measured_return_timeline = None
-            self._return_timeline_cursor = None
             self._return_cache = self._intermediate_cache
             self._ground_truth_return_cache = self._ground_truth_cache
         self._history_idx = torch.arange(max_history, device=gs.device, dtype=gs.tc_int)
@@ -580,31 +571,32 @@ class SensorArray(RBC, Generic[OptionsT, DataT]):
 
     @property
     def data(self) -> Iterator[array_class.DataItem]:
-        """Yield every array of the type under the name of its struct and field, with its kind (see 'Solver.data').
+        """Yield every array of the type with its kind (see 'Solver.data'), a struct's arrays under its name and field.
 
-        The host cursor of each ring pair is copied into its array first, so a checkpoint carries it. A subclass or
-        mixin holding structs overrides it, yields from super first and then from its own.
+        The cursor of a ring pair is yielded as a one-element alias of the host index, so writing it back moves the
+        ring. A subclass or mixin holding arrays overrides it, yields from super first and then its own.
         """
-        yield from array_class.iter_data(self.sensors_info, "sensors_info")
+        yield array_class.DataItem("sensors_cache_start", self.sensors_cache_start, array_class.DataKind.CONSTANT)
+        yield array_class.DataItem("delays_ts", self.delays_ts, array_class.DataKind.INFO)
+        yield array_class.DataItem("jitter_ts", self.jitter_ts, array_class.DataKind.INFO)
         if not self.uses_ring_pipeline:
             return
-        self._timeline_cursor.copy_(self._measured_timeline.idx)
-        if self._return_timeline_cursor is not None:
-            self._return_timeline_cursor.copy_(self._measured_return_timeline.idx)
         yield from array_class.iter_data(self.sensors_state, "sensors_state")
+        kind = array_class.DataKind.STATE
+        yield array_class.DataItem("timeline_cursor", self._measured_timeline.idx.reshape(1), kind)
+        yield array_class.DataItem("intermediate_cache", self._intermediate_cache, kind)
+        if self._measured_return_timeline is not None:
+            yield array_class.DataItem("ground_truth_return_timeline", self._ground_truth_return_timeline.buffer, kind)
+            yield array_class.DataItem("measured_return_timeline", self._measured_return_timeline.buffer, kind)
+            yield array_class.DataItem("return_timeline_cursor", self._measured_return_timeline.idx.reshape(1), kind)
+            yield array_class.DataItem("return_cache", self._return_cache, kind)
+            yield array_class.DataItem("ground_truth_return_cache", self._ground_truth_return_cache, kind)
 
     def __setstate__(self, state: "SolverCheckpoint") -> None:
-        """Write back the arrays of the kinds a record holds, rejecting a record read from another build.
-
-        The ring cursors and the flags gating the per-step work follow the arrays written back.
-        """
+        """Write back the arrays of the kinds a record holds, rejecting a record read from another build, and recompute
+        the flags gating the per-step work from the tables written back."""
         array_class.fill_data((item for item in self.data if item.kind in state.kinds), state.arrays)
         self.has_any_jitter = bool((self.jitter_ts > gs.EPS).any().item())
-        if not self.uses_ring_pipeline:
-            return
-        self._measured_timeline.idx.copy_(self._timeline_cursor[0])
-        if self._return_timeline_cursor is not None:
-            self._measured_return_timeline.idx.copy_(self._return_timeline_cursor[0])
 
     # =============================== reads and writes ===============================
 
@@ -876,17 +868,11 @@ class SimpleSensorArray(SensorArray[OptionsT, DataT]):
             (_to_tuple(sensor_options.random_walk, length_per_value=n) for sensor_options, n in spans), ()
         )
         noise = sum((_to_tuple(sensor_options.noise, length_per_value=n) for sensor_options, n in spans), ())
-        self.imperfections_info = array_class.get_sensors_imperfections_info(_B, self.n_cols)
-        info = self.imperfections_info
-        self.resolution = qd_to_torch(info.resolution, copy=False)
-        self.resolution[:] = torch.tensor(resolution, dtype=gs.tc_float, device=gs.device)
-        self.bias = qd_to_torch(info.bias, copy=False)
-        self.bias[:] = torch.tensor(bias, dtype=gs.tc_float, device=gs.device)
-        self.random_walk = qd_to_torch(info.random_walk, copy=False)
-        self.random_walk[:] = torch.tensor(random_walk, dtype=gs.tc_float, device=gs.device)
-        self.noise = qd_to_torch(info.noise, copy=False)
-        self.noise[:] = torch.tensor(noise, dtype=gs.tc_float, device=gs.device)
-        self._cur_random_walk = qd_to_torch(info.cur_random_walk, copy=False)
+        self.resolution = torch.stack([torch.as_tensor(resolution, dtype=gs.tc_float, device=gs.device)] * _B)
+        self.bias = torch.stack([torch.as_tensor(bias, dtype=gs.tc_float, device=gs.device)] * _B)
+        self.random_walk = torch.stack([torch.as_tensor(random_walk, dtype=gs.tc_float, device=gs.device)] * _B)
+        self._cur_random_walk = torch.zeros_like(self.random_walk)
+        self.noise = torch.stack([torch.as_tensor(noise, dtype=gs.tc_float, device=gs.device)] * _B)
         sensors_options = [sensor_options for sensor_options, _ in spans]
         # Python flags gating the per-step imperfection work without a GPU sync. The setters recompute them from the
         # whole table (see set_noise).
@@ -914,7 +900,12 @@ class SimpleSensorArray(SensorArray[OptionsT, DataT]):
     @property
     def data(self) -> Iterator[array_class.DataItem]:
         yield from super().data
-        yield from array_class.iter_data(self.imperfections_info, "imperfections_info")
+        kind = array_class.DataKind.INFO
+        yield array_class.DataItem("resolution", self.resolution, kind)
+        yield array_class.DataItem("bias", self.bias, kind)
+        yield array_class.DataItem("random_walk", self.random_walk, kind)
+        yield array_class.DataItem("noise", self.noise, kind)
+        yield array_class.DataItem("cur_random_walk", self._cur_random_walk, array_class.DataKind.STATE)
 
     def __setstate__(self, state: "SolverCheckpoint") -> None:
         super().__setstate__(state)

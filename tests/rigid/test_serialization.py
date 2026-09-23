@@ -711,6 +711,15 @@ def test_trajectory_replay(n_envs, checkpoint_scene, tmp_path, show_viewer, capl
             max_size=1,
         ),
     )
+    # A sensor with a delay, a history and noise, so its rings and its random measured values are part of the state
+    imu = scene.add_sensor(
+        gs.sensors.IMU(
+            entity_idx=box.idx,
+            delay=2 * scene.sim.dt,
+            history_length=3,
+            acc_noise=(0.1, 0.1, 0.1),
+        )
+    )
     caplog.clear()
     with caplog.at_level("WARNING"):
         scene.build(n_envs=n_envs)
@@ -718,14 +727,16 @@ def test_trajectory_replay(n_envs, checkpoint_scene, tmp_path, show_viewer, capl
     # The inputs of a step are recorded whether a setter or a pre-step callback writes them
     scene.register_pre_step_callback(lambda: arm.control_dofs_position([0.3 + 0.001 * scene.sim.cur_step_global, -0.3]))
     # A frame is the state a step starts from, so the record of frame i is read right before step i
-    states, ghosts_pos, forces, times = [], [], [], []
+    states, ghosts_pos, forces, times, imu_reads = [], [], [], [], []
     for i_step in range(N_STEPS):
         ghost.set_dofs_position([0.01 * i_step, 0.0, 0.0, 0.0, 0.0, 0.0])
         states.append(scene.sim.rigid_solver.get_state())
         ghosts_pos.append(ghost.get_links_pos())
         forces.append(box.get_contacts()["force_a"])
         times.append(scene.get_time())
+        imu_reads.append((imu.read(), imu.read_ground_truth()))
         scene.step()
+    final_imu_read = imu.read_ground_truth()
     final_state = scene.sim.rigid_solver.get_state()
     final_force = box.get_contacts()["force_a"]
     scene.reset()
@@ -775,6 +786,19 @@ def test_trajectory_replay(n_envs, checkpoint_scene, tmp_path, show_viewer, capl
     assert_equal(replayed_state.qpos, final_state.qpos)
     assert_equal(replayed_state.dofs_vel, final_state.dofs_vel)
     assert_equal(replay_scene.entities[1].get_contacts()["force_a"], final_force)
+    # The description carries no sensor, so the scene loaded from the file reads none, and the frames put the sensors
+    # of the scene that recorded them back where they stood, delayed and noisy measured values included, in both modes
+    assert not replay_scene.sim._sensor_manager.sensors
+    for trajectory in (Trajectory(exact_path, scene=scene), Trajectory(compressed_path, scene=scene)):
+        for index, (measured, ground_truth) in enumerate(imu_reads):
+            trajectory.seek(index)
+            for replayed, recorded in zip((*imu.read(), *imu.read_ground_truth()), (*measured, *ground_truth)):
+                assert_equal(replayed, recorded)
+        # The ground truth of the step after a frame follows from the state put back, the measured value draws new noise
+        trajectory.seek(N_STEPS - 1)
+        scene.step()
+        for replayed, recorded in zip(imu.read_ground_truth(), final_imu_read):
+            assert_equal(replayed, recorded)
     # The frame after the run is the state the reset left behind, and seeking it puts the scene where the run ended
     assert_equal(
         exact_trajectory.frame(N_STEPS)["RigidSolver.rigid_info.qpos"],

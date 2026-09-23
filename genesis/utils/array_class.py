@@ -3112,89 +3112,22 @@ GeomsInitAABB = qd.Tensor
 
 
 @dataclasses.dataclass(eq=True, kw_only=False, frozen=True)
-class SensorsInfo:
-    """The per-sensor tables of one sensor type (see SensorArray): the first column of each sensor in the flat cache of
-    the type, and the read delay and jitter of each sensor per environment, in steps."""
-
-    kind: ClassVar[DataKind] = DataKind.INFO
-
-    cache_start: qd.Tensor = of_kind(DataKind.CONSTANT)
-    delays_ts: qd.Tensor
-    jitter_ts: qd.Tensor
-
-
-def get_sensors_info(_B, n_sensors):
-    return SensorsInfo(
-        cache_start=V(dtype=gs.qd_int, shape=(n_sensors,)),
-        delays_ts=V(dtype=gs.qd_int, shape=(_B, n_sensors)),
-        jitter_ts=V(dtype=gs.qd_float, shape=(_B, n_sensors)),
-    )
-
-
-@dataclasses.dataclass(eq=True, kw_only=False, frozen=True)
 class SensorsState:
-    """The caches and rings of one sensor type going through the ring pipeline (see SensorArray.build).
-
-    The working caches and the timeline rings hold the intermediate dtype of the type, the return caches and rings its
-    return dtype. A ring is laid slot-major, and its cursor holds the slot of the current step. The return rings and
-    caches are shaped () when the type reads its working caches directly.
-    """
+    """The caches of one sensor type its kernels write (see SensorArray.build): the ground truth of the step, and the
+    timeline rings of both branches, laid slot-major, all in the intermediate dtype of the type."""
 
     kind: ClassVar[DataKind] = DataKind.STATE
 
     ground_truth_cache: qd.Tensor
-    intermediate_cache: qd.Tensor
     ground_truth_timeline: qd.Tensor
     measured_timeline: qd.Tensor
-    timeline_cursor: qd.Tensor
-    ground_truth_return_timeline: qd.Tensor
-    measured_return_timeline: qd.Tensor
-    return_timeline_cursor: qd.Tensor
-    return_cache: qd.Tensor
-    ground_truth_return_cache: qd.Tensor
 
 
-def get_sensors_state(_B, n_cols, n_timeline, n_return_timeline, intermediate_dtype, return_dtype):
-    has_return_rings = n_return_timeline > 0
+def get_sensors_state(_B, n_cols, n_timeline, intermediate_dtype):
     return SensorsState(
         ground_truth_cache=V(dtype=intermediate_dtype, shape=(_B, n_cols)),
-        intermediate_cache=V(dtype=intermediate_dtype, shape=(_B, n_cols)),
         ground_truth_timeline=V(dtype=intermediate_dtype, shape=(n_timeline, _B, n_cols)),
         measured_timeline=V(dtype=intermediate_dtype, shape=(n_timeline, _B, n_cols)),
-        timeline_cursor=V(dtype=gs.qd_int, shape=(1,)),
-        ground_truth_return_timeline=V(
-            dtype=return_dtype, shape=maybe_shape((n_return_timeline, _B, n_cols), has_return_rings)
-        ),
-        measured_return_timeline=V(
-            dtype=return_dtype, shape=maybe_shape((n_return_timeline, _B, n_cols), has_return_rings)
-        ),
-        return_timeline_cursor=V(dtype=gs.qd_int, shape=maybe_shape((1,), has_return_rings)),
-        return_cache=V(dtype=return_dtype, shape=maybe_shape((_B, n_cols), has_return_rings)),
-        ground_truth_return_cache=V(dtype=return_dtype, shape=maybe_shape((_B, n_cols), has_return_rings)),
-    )
-
-
-@dataclasses.dataclass(eq=True, kw_only=False, frozen=True)
-class SensorsImperfectionsInfo:
-    """The hardware imperfections of one sensor type (see SimpleSensorArray), one value per element of the flat cache
-    and per environment, and the accumulated random walk of the measured branch."""
-
-    kind: ClassVar[DataKind] = DataKind.INFO
-
-    resolution: qd.Tensor
-    bias: qd.Tensor
-    random_walk: qd.Tensor
-    noise: qd.Tensor
-    cur_random_walk: qd.Tensor = of_kind(DataKind.STATE)
-
-
-def get_sensors_imperfections_info(_B, n_cols):
-    return SensorsImperfectionsInfo(
-        resolution=V(dtype=gs.qd_float, shape=(_B, n_cols)),
-        bias=V(dtype=gs.qd_float, shape=(_B, n_cols)),
-        random_walk=V(dtype=gs.qd_float, shape=(_B, n_cols)),
-        noise=V(dtype=gs.qd_float, shape=(_B, n_cols)),
-        cur_random_walk=V(dtype=gs.qd_float, shape=(_B, n_cols)),
     )
 
 
