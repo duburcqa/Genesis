@@ -357,26 +357,19 @@ class SensorArray(RBC, Generic[OptionsT, DataT]):
             return
 
         if self.has_any_jitter:
-            # Uniform jitter in [0, jitter_ts) per env per sensor. Combined with the `jitter <= delay` and `jitter < dt`
-            # option constraints, the effective per-step shift cannot wrap the ring.
+            # Uniform jitter in [0, jitter_ts) per env per sensor, one draw shared by the columns of a sensor. Combined
+            # with the `jitter <= delay` and `jitter < dt` option constraints, the effective per-step shift cannot wrap
+            # the ring. Probabilistic rounding of the continuous-time delay onto integer ring slots: with `jitter < dt`
+            # (one slot), the realized jitter sample `j` is in `[0, 1)`; adding `uniform[0, 1)` then flooring picks the
+            # next slot (`D + 1`) with probability `j`, preserving the expected jitter shift while staying dtype-safe
+            # (no interpolation between adjacent slots).
             cur_jitter_ts = torch.rand_like(self.jitter_ts).mul_(self.jitter_ts)
+            cur_delays_ts = self.delays_ts + cur_jitter_ts + torch.rand_like(cur_jitter_ts)
+            # The gather of the ring takes an int64 index
+            delays_cols = cur_delays_ts.to(dtype=torch.int64)[:, self._cols_sensor_idx]
         else:
-            cur_jitter_ts = None
-
-        tensor_start = 0
-        for i_s, tensor_size in enumerate(self.cache_sizes):
-            cur_delay_ts = self.delays_ts[:, i_s]
-            if cur_jitter_ts is not None:
-                # Probabilistic rounding of the continuous-time delay onto integer ring slots: with `jitter < dt` (one
-                # slot), the realized jitter sample `j` is in `[0, 1)`; adding `uniform[0, 1)` then flooring picks the
-                # next slot (`D + 1`) with probability `j`, preserving the expected jitter shift while staying
-                # dtype-safe (no interpolation between adjacent slots).
-                cur_delay_ts = cur_delay_ts + cur_jitter_ts[:, i_s] + torch.rand_like(cur_jitter_ts[:, i_s])
-            # The per-row gather of the ring takes an int64 index
-            cur_delay_ts_int = cur_delay_ts.to(dtype=torch.int64)
-            tensor_slice = slice(tensor_start, tensor_start + tensor_size)
-            return_cache[:, tensor_slice].copy_(return_ring.at(cur_delay_ts_int, tensor_slice, per_row=True))
-            tensor_start += tensor_size
+            delays_cols = self._delays_cols
+        return_cache.copy_(return_ring.at(delays_cols, per_row=True))
 
     def _post_process(self, tensor: torch.Tensor, timeline: TensorRingBuffer, *, is_measured: bool) -> torch.Tensor:
         """
@@ -515,6 +508,13 @@ class SensorArray(RBC, Generic[OptionsT, DataT]):
             self._return_cache = self._intermediate_cache
             self._ground_truth_return_cache = self._ground_truth_cache
         self._history_idx = torch.arange(max_history, device=gs.device, dtype=gs.tc_int)
+        # The sensor of each column of the flat cache, and the read delay of each column per environment, so the delay
+        # sampling gathers every sensor in one pass (see _apply_delay)
+        self._cols_sensor_idx = torch.repeat_interleave(
+            torch.arange(self.n_sensors, device=gs.device), torch.tensor(self.cache_sizes, device=gs.device)
+        )
+        delays_cols = [delay_ts for delay_ts, size in zip(delays_ts, self.cache_sizes) for _ in range(size)]
+        self._delays_cols = torch.stack([torch.as_tensor(delays_cols, device=gs.device)] * _B)
 
     def step(self):
         """Compute one step of data for every sensor of the type.

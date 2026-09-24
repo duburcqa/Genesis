@@ -50,17 +50,14 @@ class TensorRingBuffer:
             systematically instead of returning a view. If `False`, then allocating memory is forbidden and will raise
             an exception if returning a view is impossible.
         per_row : bool, optional
-            If True, `idx` must be a 1D tensor of length self.buffer.shape[1] selecting one ring slot per row of
-            the second buffer dimension. `others_idx` applies to the remaining dimensions. Result shape:
-            (self.buffer.shape[1], *trailing_slice_shape). Always allocates memory.
+            If True, `idx` is an integer tensor shaped as one slot, `self.buffer.shape[1:]`, selecting a ring slot per
+            element; `others_idx` is unused. The result is that slot-shaped gather, in fresh memory.
         """
-        # 'idx' is free to be a device tensor: a 0-dim host tensor is a valid scalar operand of a device tensor, so the
-        # result follows the device of 'idx' and the selection below stays where the buffer lives
-        rel_idx = (self.idx - idx) % self.N
+        # The slot arithmetic runs on Python integers: the host index only ever selects a slot, and a tensor operand
+        # would put the selection itself on the tensor path
+        rel_idx = (int(self.idx) - idx) % self.N
         if per_row:
-            sub = self.buffer[(slice(None), slice(None), *others_idx)] if others_idx else self.buffer
-            idx_expanded = rel_idx.view(1, -1, *([1] * (sub.ndim - 2))).expand(1, *sub.shape[1:])
-            return sub.gather(0, idx_expanded).squeeze(0)
+            return self.buffer.gather(0, rel_idx[None])[0]
 
         assert len(others_idx) < self.buffer.ndim
         tensor = self.buffer[(rel_idx, *others_idx)]
@@ -80,8 +77,8 @@ class TensorRingBuffer:
         tensor : torch.Tensor
             The tensor to copy into the ring buffer.
         """
-        self.buffer[self.idx] = tensor
+        self.buffer[int(self.idx)] = tensor
 
     def rotate(self):
         """Advance the index to the next slot, wrapping around the ring."""
-        self.idx[()] = (self.idx + 1) % self.N
+        self.idx.add_(1).remainder_(self.N)
