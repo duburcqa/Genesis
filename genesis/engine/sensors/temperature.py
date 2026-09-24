@@ -259,14 +259,28 @@ def _qd_polygon_area_from_points_3d(i_b: int, n: int, scratch: qd.Tensor, eps: f
 
 
 @qd.kernel
-def _kernel_compute_contact_areas(
+def _kernel_contact_heat(
+    dt: float,
+    output: qd.Tensor,
+    sensors_cache_start: qd.Tensor,
     dyn_state: array_class.DynState,
     collider_state: array_class.ColliderState,
     temperature_state: TemperatureGridState,
+    links_info: array_class.SensorsLinksInfo,
+    temperature_info: TemperatureGridInfo,
     eps: float,
+    simulate_link_temps: qd.template(),
 ):
-    """Compute the area of every contact of the step, shared equally among the contacts of one pair of links."""
-    n_batches = temperature_state.contact_area.shape[0]
+    """Conduct the heat of every contact of the step into the grid cells and the link temperatures.
+
+    The area of each contact is shared equally among the contacts of one pair of links. Each contact heats the grid
+    cell under it on the sensor link from the other link, and exchanges heat between its two links when the link
+    temperatures are simulated.
+    """
+    n_batches = output.shape[0]
+    n_sensors = links_info.links_idx.shape[0]
+
+    # The area of every contact, shared equally among the contacts of one pair of links, which the passes below read
     for i_b in range(n_batches):
         # A candidate slot beyond the contacts of the step keeps no area from the previous step
         for i_c in range(temperature_state.contact_area.shape[1]):
@@ -352,31 +366,6 @@ def _kernel_compute_contact_areas(
                 contact_idx = gs.qd_int(temperature_state.contact_area_scratch[i_b, k, _ScratchIdx.GROUP_CONTACT_IDX])
                 temperature_state.contact_area[i_b, contact_idx] = area_per_contact
 
-
-@qd.func
-def _qd_k_eff(k_a: float, k_b: float, eps: float) -> float:
-    """Return the effective conductivity of two materials in series, ``2 * k_a * k_b / (k_a + k_b + eps)``."""
-    return gs.qd_float(2.0) * k_a * k_b / (k_a + k_b + eps)
-
-
-@qd.kernel
-def _kernel_contact_heat(
-    dt: float,
-    output: qd.Tensor,
-    sensors_cache_start: qd.Tensor,
-    dyn_state: array_class.DynState,
-    collider_state: array_class.ColliderState,
-    temperature_state: TemperatureGridState,
-    links_info: array_class.SensorsLinksInfo,
-    temperature_info: TemperatureGridInfo,
-    eps: float,
-    simulate_link_temps: qd.template(),
-):
-    """Heat the grid cell under each contact of a sensor link by conduction from the other link over one step, and
-    exchange heat between the links of every contact when their temperatures are simulated."""
-    n_batches = output.shape[0]
-    n_sensors = links_info.links_idx.shape[0]
-
     # Grid update, for the contacts involving a sensorized link
     for i_s, i_b in qd.ndrange(n_sensors, n_batches):
         sensor_link_idx = links_info.links_idx[i_s]
@@ -409,7 +398,8 @@ def _kernel_contact_heat(
                 if qd.static(simulate_link_temps):
                     T_other = temperature_state.link_temps[i_b, other_link]
                 k_other = temperature_info.material_properties[_PropIdx.CONDUCTIVITY, mat_other]
-                k_eff = _qd_k_eff(k_sensor, k_other, eps)
+                # Effective conductivity of the two materials in series
+                k_eff = gs.qd_float(2.0) * k_sensor * k_other / (k_sensor + k_other + eps)
                 p_world = collider_state.contact_data.pos[i_col, i_b]
                 link_pos = dyn_state.links.pos[sensor_link_idx, i_b]
                 link_quat = dyn_state.links.quat[sensor_link_idx, i_b]
@@ -448,7 +438,7 @@ def _kernel_contact_heat(
                 T_lb = temperature_state.link_temps[i_b, lb]
                 k_la = temperature_info.material_properties[_PropIdx.CONDUCTIVITY, mat_la] + eps
                 k_lb = temperature_info.material_properties[_PropIdx.CONDUCTIVITY, mat_lb] + eps
-                k_eff = _qd_k_eff(k_la, k_lb, eps)
+                k_eff = gs.qd_float(2.0) * k_la * k_lb / (k_la + k_lb + eps)
                 area = temperature_state.contact_area[i_b, i_c] + eps
                 vol_la = temperature_info.link_volume[la] + eps
                 vol_lb = temperature_info.link_volume[lb] + eps
@@ -737,7 +727,6 @@ class TemperatureGridSensorArray(RigidSensorArrayMixin, SimpleSensorArray[Temper
         collider_state = solver.collider.collider_state
         if gs.backend == gs.metal:
             torch.mps.synchronize()
-        _kernel_compute_contact_areas(solver.dyn_state, collider_state, self.temperature_state, gs.EPS)
         _kernel_contact_heat(
             dt,
             self.sensors_state.ground_truth_cache,

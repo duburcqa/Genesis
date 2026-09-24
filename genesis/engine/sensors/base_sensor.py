@@ -501,12 +501,10 @@ class SensorArray(RBC, Generic[OptionsT, DataT]):
                 idx=self._ground_truth_return_timeline.idx,
             )
             self._return_cache = torch.zeros(cache_shape, dtype=return_dtype, device=gs.device)
-            self._ground_truth_return_cache = torch.zeros(cache_shape, dtype=return_dtype, device=gs.device)
         else:
             self._ground_truth_return_timeline = None
             self._measured_return_timeline = None
             self._return_cache = self._intermediate_cache
-            self._ground_truth_return_cache = self._ground_truth_cache
         self._history_idx = torch.arange(max_history, device=gs.device, dtype=gs.tc_int)
         # The sensor of each column of the flat cache, and the read delay of each column per environment, so the delay
         # sampling gathers every sensor in one pass (see _apply_delay)
@@ -537,7 +535,6 @@ class SensorArray(RBC, Generic[OptionsT, DataT]):
         self._ground_truth_return_timeline.rotate()
         self._measured_return_timeline.set(measured_projected)
         self._ground_truth_return_timeline.set(ground_truth_projected)
-        self._ground_truth_return_cache.copy_(self._ground_truth_return_timeline.at(0, copy=False))
         self._apply_delay(self._measured_return_timeline, self._return_cache)
 
     def reset(self, envs_idx):
@@ -562,7 +559,6 @@ class SensorArray(RBC, Generic[OptionsT, DataT]):
                 ring.buffer[(slice(None), *envs_idx)] = 0
         if self._return_cache is not self._intermediate_cache:
             self._return_cache[envs_idx] = 0
-            self._ground_truth_return_cache[envs_idx] = 0
 
     def destroy(self):
         """Release the resources of the type, when the scene is destroyed."""
@@ -590,7 +586,6 @@ class SensorArray(RBC, Generic[OptionsT, DataT]):
             yield array_class.DataItem("measured_return_timeline", self._measured_return_timeline.buffer, kind)
             yield array_class.DataItem("return_timeline_cursor", self._measured_return_timeline.idx.reshape(1), kind)
             yield array_class.DataItem("return_cache", self._return_cache, kind)
-            yield array_class.DataItem("ground_truth_return_cache", self._ground_truth_return_cache, kind)
 
     def __setstate__(self, state: "SolverCheckpoint") -> None:
         """Write back the arrays of the kinds a record holds, rejecting a record read from another build, and recompute
@@ -613,8 +608,7 @@ class SensorArray(RBC, Generic[OptionsT, DataT]):
             tensor = blocks[0] if len(blocks) == 1 else torch.cat(blocks, dim=1)
         else:
             # The return cache `step` populated; _get_formatted_data selects the environments from it
-            return_cache = self._ground_truth_return_cache if is_ground_truth else self._return_cache
-            tensor = return_cache[:, cache_slice]
+            tensor = self._ground_truth_return(is_ground_truth)[:, cache_slice]
         return self._get_formatted_data(i_s, tensor, envs_idx)
 
     def read_all(self, entity_idx: int | None = None, envs_idx=None, is_ground_truth: bool = False) -> torch.Tensor:
@@ -635,7 +629,7 @@ class SensorArray(RBC, Generic[OptionsT, DataT]):
         if max_history > 0:
             tensor = self._gather_history(max_history, is_ground_truth)[indices_to_mask(envs_idx, None, cols)]
         else:
-            return_cache = self._ground_truth_return_cache if is_ground_truth else self._return_cache
+            return_cache = self._ground_truth_return(is_ground_truth)
             tensor = return_cache[indices_to_mask(envs_idx, cols)]
             # A slice selection views the cache, and the caller is free to mutate what read_all returns
             if tensor.untyped_storage().data_ptr() == return_cache.untyped_storage().data_ptr():
@@ -648,6 +642,18 @@ class SensorArray(RBC, Generic[OptionsT, DataT]):
         for i_s, sensor in enumerate(self._sensors):
             if sensor.options.draw_debug:
                 self._draw_debug(i_s, context)
+
+    def _ground_truth_return(self, is_ground_truth: bool) -> torch.Tensor:
+        """Return the cache of the requested branch, as the last step left it.
+
+        The measured branch reads the cache the delay sampling fills. The ground truth branch knows no delay and reads
+        the current slot of its return ring, or the ground truth cache when the type keeps no ring.
+        """
+        if not is_ground_truth:
+            return self._return_cache
+        if self._ground_truth_return_timeline is None:
+            return self._ground_truth_cache
+        return self._ground_truth_return_timeline.at(0, copy=False)
 
     def _cache_slice(self, i_s: int) -> slice:
         """The columns of sensor ``i_s`` in the flat cache of the type."""

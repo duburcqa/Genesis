@@ -1206,6 +1206,7 @@ def _func_elastomer_min_signed_dist_bvh(
 
 @qd.kernel(fastcache=False)
 def _kernel_elastomer_probe_depth_bvh(
+    i_slot: int,
     env_bvh_idx_a: qd.types.ndarray(),
     env_bvh_idx_b: qd.types.ndarray(),
     track_geom_mask: qd.Tensor,
@@ -1213,20 +1214,23 @@ def _kernel_elastomer_probe_depth_bvh(
     bvh_morton_codes_a: qd.template(),
     bvh_nodes_b: qd.template(),
     bvh_morton_codes_b: qd.template(),
+    ground_truth_timeline: qd.Tensor,
     dyn_state: array_class.DynState,
     surface_state: ElastomerSurfaceState,
     dyn_info: array_class.DynInfo,
     links_info: array_class.SensorsLinksInfo,
     probes_info: ProbesInfo,
+    sensors_cache_start: qd.Tensor,
+    taxel_info: ElastomerTaxelInfo,
     max_query_dist: float,
     is_split: qd.template(),
 ):
     """
-    Compute the contact depth of each probe from the collision bounding volume hierarchy (BVH) entries of the rigid
-    solver, folded when split and gated by ``track_geom_mask``.
+    Compute the contact depth of each probe from the collision BVH entries, then the dilation of the direct sensors.
 
-    It writes ``surface_state.probe_depth_buf`` like ``_kernel_elastomer_probe_depth``, and the dilate accumulator
-    consumes the same buffer downstream.
+    The bounding volume hierarchy (BVH) entries of the rigid solver are folded when split and gated by
+    ``track_geom_mask``. The kernel writes ``surface_state.probe_depth_buf`` like ``_kernel_elastomer_probe_depth``,
+    and slot ``i_slot`` of the ground truth ring for the direct sensors.
     """
     total_n_probes = probes_info.sensor_idx.shape[0]
     n_batches = surface_state.probe_depth_buf.shape[0]
@@ -1273,23 +1277,75 @@ def _kernel_elastomer_probe_depth_bvh(
                 signed = signed_b
         surface_state.probe_depth_buf[i_b, i_p] = qd.max(gs.qd_float(0.0), -signed)
 
+    # The dilation of every target probe of a direct sensor from the depths the loop above wrote (a grid sensor takes
+    # the FFT path): each thread sums the Gaussian contributions of the in-contact probes of its sensor into a register
+    # and overwrites its slot, so no atomic add and no pre-zeroing is needed
+    for i_b, i_p in qd.ndrange(n_batches, total_n_probes):
+        i_s = probes_info.sensor_idx[i_p]
+        if taxel_info.use_grid_fft[i_s]:
+            continue
+        n_probes = probes_info.n_probes_per_sensor[i_s]
+        probe_start = probes_info.sensor_probe_start[i_s]
+        cache_start = sensors_cache_start[i_s]
+        lam = taxel_info.lambda_d[i_s]
+        scale = taxel_info.dilate_scale[i_s]
+        n_exp = taxel_info.normal_exponent[i_s]
+        comp = taxel_info.compressibility[i_s]
+        eps = taxel_info.dilation_reg[i_s]
+        _i_p = i_p - probe_start
+
+        # Inactive filler probe: reads zero, no dilation accumulated.
+        if probes_info.radii[i_p] <= gs.qd_float(0.0):
+            for k in qd.static(range(3)):
+                ground_truth_timeline[i_slot, i_b, cache_start + _i_p * 3 + k] = gs.qd_float(0.0)
+            continue
+
+        target_local = probes_info.positions[i_p]
+        target_normal = probes_info.local_normals[i_p]
+
+        acc = qd.Vector.zero(gs.qd_float, 3)
+        for j in range(n_probes):
+            j_p = probe_start + j
+            src_depth = surface_state.probe_depth_buf[i_b, j_p]
+            if src_depth <= gs.qd_float(0.0):
+                continue
+            contribution = _func_elastomer_direct_dilate_contribution(
+                probes_info.positions[j_p],
+                target_local,
+                target_normal,
+                src_depth,
+                lam,
+                scale,
+                n_exp,
+                comp,
+                eps,
+            )
+            for k in qd.static(range(3)):
+                acc[k] = acc[k] + contribution[k]
+
+        for k in qd.static(range(3)):
+            ground_truth_timeline[i_slot, i_b, cache_start + _i_p * 3 + k] = acc[k]
+
 
 @qd.kernel(fastcache=True)
 def _kernel_elastomer_probe_depth(
+    i_slot: int,
+    ground_truth_timeline: qd.Tensor,
     dyn_state: array_class.DynState,
     surface_state: ElastomerSurfaceState,
     dyn_info: array_class.DynInfo,
     collider_info: array_class.ColliderInfo,
     links_info: array_class.SensorsLinksInfo,
     probes_info: ProbesInfo,
+    sensors_cache_start: qd.Tensor,
     track_geoms_info: ElastomerGeomsInfo,
+    taxel_info: ElastomerTaxelInfo,
 ):
     """
     Compute the contact depth of each probe from the signed distance fields (SDFs) of the tracked geoms, parallel over
-    (env, probe).
+    (env, probe), then the dilation of the direct sensors from them.
 
-    It writes only ``surface_state.probe_depth_buf``. The dilate accumulation runs in a separate target-major kernel
-    without atomics.
+    It writes ``surface_state.probe_depth_buf`` and slot ``i_slot`` of the ground truth ring for the direct sensors.
     """
     total_n_probes = probes_info.sensor_idx.shape[0]
     n_batches = surface_state.probe_depth_buf.shape[0]
@@ -1312,26 +1368,9 @@ def _kernel_elastomer_probe_depth(
 
         surface_state.probe_depth_buf[i_b, i_p] = qd.max(gs.qd_float(0.0), -min_sdf)
 
-
-@qd.kernel(fastcache=True)
-def _kernel_elastomer_dilate_accumulate(
-    i_slot: int,
-    ground_truth_timeline: qd.Tensor,
-    surface_state: ElastomerSurfaceState,
-    probes_info: ProbesInfo,
-    sensors_cache_start: qd.Tensor,
-    taxel_info: ElastomerTaxelInfo,
-):
-    """
-    Accumulate the dilation onto each target probe of the sensors on the direct path, into the ground truth slot.
-
-    Each (env, target_probe) thread sums the Gaussian contributions of every in-contact source probe of its sensor into
-    a register and overwrites its output slot, so no atomic add and no pre-zeroing is needed (see
-    ``_update_current_timestep_data`` for the write order). Grid sensors are skipped and take the FFT path.
-    """
-    total_n_probes = probes_info.sensor_idx.shape[0]
-    n_batches = surface_state.probe_depth_buf.shape[0]
-
+    # The dilation of every target probe of a direct sensor from the depths the loop above wrote (a grid sensor takes
+    # the FFT path): each thread sums the Gaussian contributions of the in-contact probes of its sensor into a register
+    # and overwrites its slot, so no atomic add and no pre-zeroing is needed
     for i_b, i_p in qd.ndrange(n_batches, total_n_probes):
         i_s = probes_info.sensor_idx[i_p]
         if taxel_info.use_grid_fft[i_s]:
@@ -2103,18 +2142,23 @@ class ElastomerTaxelSensorArray(
         # measured slot is copied at the end.
         if (self.contact_depth_query or "sdf") == "sdf":
             _kernel_elastomer_probe_depth(
+                i_slot,
+                self.sensors_state.ground_truth_timeline,
                 solver.dyn_state,
                 state,
                 solver.dyn_info,
                 solver.collider.collider_info,
                 self.links_info,
                 self.probes_info,
+                self.sensors_cache_start,
                 self.track_geoms_info,
+                self.taxel_info,
             )
         else:
             collision_bvh_contexts = self._raycast.collision_bvh_contexts
             entry_a, entry_b = collision_bvh_contexts[0], collision_bvh_contexts[-1]
             _kernel_elastomer_probe_depth_bvh(
+                i_slot,
                 entry_a.env_bvh_idx,
                 entry_b.env_bvh_idx,
                 self.sensor_candidate_geom_mask,
@@ -2122,22 +2166,17 @@ class ElastomerTaxelSensorArray(
                 entry_a.bvh.morton_codes,
                 entry_b.bvh.nodes,
                 entry_b.bvh.morton_codes,
+                self.sensors_state.ground_truth_timeline,
                 solver.dyn_state,
                 state,
                 solver.dyn_info,
                 self.links_info,
                 self.probes_info,
+                self.sensors_cache_start,
+                self.taxel_info,
                 max_query_dist=_ELASTOMER_RAYCAST_QUERY_DIST,
                 is_split=entry_b is not entry_a,
             )
-        _kernel_elastomer_dilate_accumulate(
-            i_slot,
-            self.sensors_state.ground_truth_timeline,
-            state,
-            self.probes_info,
-            self.sensors_cache_start,
-            self.taxel_info,
-        )
         # The FFT dilation reads the probe depths the kernels wrote and writes the slot they wrote (see qd_to_torch)
         if is_metal:
             qd.sync()

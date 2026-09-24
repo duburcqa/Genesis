@@ -96,8 +96,10 @@ def _func_query_contact_depth_penetration(
     return max_pen_gt, max_pen_m
 
 
-@qd.kernel
-def _kernel_build_sensor_contact_idx(
+@qd.func
+def _func_build_sensor_contact_idx(
+    i_b: int,
+    i_s: int,
     filter_links_idx: qd.types.ndarray(),
     collider_state: array_class.ColliderState,
     prefilter_state: ContactPrefilterState,
@@ -113,28 +115,27 @@ def _kernel_build_sensor_contact_idx(
     count reaching the last dimension of ``sensor_contacts_idx``) truncates the list silently (see the
     ``MAX_CONTACTS_PER_SENSOR`` comment in tactile_shared.py).
     """
-    n_sensors = links_info.links_idx.shape[0]
-    n_batches = prefilter_state.sensor_n_contacts.shape[0]
     max_per_sensor = prefilter_state.sensor_contacts_idx.shape[2]
-    for i_b, i_s in qd.ndrange(n_batches, n_sensors):
-        link = links_info.links_idx[i_s]
-        count = gs.qd_int(0)
-        n_c = collider_state.n_contacts[i_b]
-        for i_c in range(n_c):
-            if count >= max_per_sensor:
-                break
-            link_a = collider_state.contact_data.link_a[i_c, i_b]
-            link_b = collider_state.contact_data.link_b[i_c, i_b]
-            is_on_a = link_a == link and not _func_link_is_filtered(i_s, link_b, filter_links_idx)
-            is_on_b = link_b == link and not _func_link_is_filtered(i_s, link_a, filter_links_idx)
-            if is_on_a or is_on_b:
-                prefilter_state.sensor_contacts_idx[i_b, i_s, count] = i_c
-                count = count + 1
-        prefilter_state.sensor_n_contacts[i_b, i_s] = count
+    link = links_info.links_idx[i_s]
+    count = gs.qd_int(0)
+    n_c = collider_state.n_contacts[i_b]
+    for i_c in range(n_c):
+        if count >= max_per_sensor:
+            break
+        link_a = collider_state.contact_data.link_a[i_c, i_b]
+        link_b = collider_state.contact_data.link_b[i_c, i_b]
+        is_on_a = link_a == link and not _func_link_is_filtered(i_s, link_b, filter_links_idx)
+        is_on_b = link_b == link and not _func_link_is_filtered(i_s, link_a, filter_links_idx)
+        if is_on_a or is_on_b:
+            prefilter_state.sensor_contacts_idx[i_b, i_s, count] = i_c
+            count = count + 1
+    prefilter_state.sensor_n_contacts[i_b, i_s] = count
 
 
-@qd.kernel
-def _kernel_build_sensor_geom_idx(
+@qd.func
+def _func_build_sensor_geom_idx(
+    i_b: int,
+    i_s: int,
     filter_links_idx: qd.types.ndarray(),
     collider_state: array_class.ColliderState,
     prefilter_state: ContactPrefilterState,
@@ -148,38 +149,35 @@ def _kernel_build_sensor_geom_idx(
     from the sensor link. Deduplication collapses the fan-out of a multicontact (tens of contacts on one pressing object
     give one geom), so the per-probe loop of the SDF path runs once per distinct contacting geom. A contact whose
     counterpart link is in the ``filter_links_idx`` row of sensor ``i_s`` is skipped, so the SDF query loop never sees a
-    filtered geom (the raycast path filters the same way in ``_kernel_build_sensor_candidate_geom_mask``) and the filter
+    filtered geom (the raycast path filters the same way in ``_func_build_sensor_candidate_geom_mask``) and the filter
     stays out of the per-probe loops. An overflow of the cap (a count reaching the last dimension of
     ``sensor_geoms_idx``) truncates the list silently (see the ``MAX_GEOMS_PER_SENSOR`` comment in tactile_shared.py).
     """
-    n_sensors = links_info.links_idx.shape[0]
-    n_batches = prefilter_state.sensor_n_geoms.shape[0]
     max_per_sensor = prefilter_state.sensor_geoms_idx.shape[2]
-    for i_b, i_s in qd.ndrange(n_batches, n_sensors):
-        link = links_info.links_idx[i_s]
-        count = gs.qd_int(0)
-        n_c = collider_state.n_contacts[i_b]
-        for i_c in range(n_c):
-            link_a = collider_state.contact_data.link_a[i_c, i_b]
-            link_b = collider_state.contact_data.link_b[i_c, i_b]
-            # A self-contact (sensor link on both sides) is deduped naturally below.
-            for side in qd.static(range(2)):
-                c_link = link_a if side == 0 else link_b
-                counterpart_link = link_b if side == 0 else link_a
-                if c_link == link and not _func_link_is_filtered(i_s, counterpart_link, filter_links_idx):
-                    i_g = (
-                        collider_state.contact_data.geom_b[i_c, i_b]
-                        if side == 0
-                        else collider_state.contact_data.geom_a[i_c, i_b]
-                    )
-                    already = False
-                    for i_seen in range(count):
-                        if prefilter_state.sensor_geoms_idx[i_b, i_s, i_seen] == i_g:
-                            already = True
-                    if not already and count < max_per_sensor:
-                        prefilter_state.sensor_geoms_idx[i_b, i_s, count] = i_g
-                        count = count + 1
-        prefilter_state.sensor_n_geoms[i_b, i_s] = count
+    link = links_info.links_idx[i_s]
+    count = gs.qd_int(0)
+    n_c = collider_state.n_contacts[i_b]
+    for i_c in range(n_c):
+        link_a = collider_state.contact_data.link_a[i_c, i_b]
+        link_b = collider_state.contact_data.link_b[i_c, i_b]
+        # A self-contact (sensor link on both sides) is deduped naturally below.
+        for side in qd.static(range(2)):
+            c_link = link_a if side == 0 else link_b
+            counterpart_link = link_b if side == 0 else link_a
+            if c_link == link and not _func_link_is_filtered(i_s, counterpart_link, filter_links_idx):
+                i_g = (
+                    collider_state.contact_data.geom_b[i_c, i_b]
+                    if side == 0
+                    else collider_state.contact_data.geom_a[i_c, i_b]
+                )
+                already = False
+                for i_seen in range(count):
+                    if prefilter_state.sensor_geoms_idx[i_b, i_s, i_seen] == i_g:
+                        already = True
+                if not already and count < max_per_sensor:
+                    prefilter_state.sensor_geoms_idx[i_b, i_s, count] = i_g
+                    count = count + 1
+    prefilter_state.sensor_n_geoms[i_b, i_s] = count
 
 
 @qd.func
@@ -202,7 +200,7 @@ def _func_query_contact_depth(
     (GT) radius and the noised radius.
 
     The func iterates over the deduplicated list of opposing geoms of the (env, sensor) pair that
-    ``_kernel_build_sensor_geom_idx`` built. Every geom in that list contacts the tracked link of the sensor, so the
+    ``_func_build_sensor_geom_idx`` built. Every geom in that list contacts the tracked link of the sensor, so the
     reported contact link is ``geoms_info.link_idx[i_g]``, the link owning the opposing geom. The axis-aligned bounding
     box (AABB) prefilter expands by ``max(probe_radius_gt, probe_radius_m)`` and covers both radii. A caller without a
     noised radius passes ``probe_radius_m == probe_radius_gt``.
@@ -301,9 +299,11 @@ def _func_kinematic_spring_damper(
 def _kernel_kinematic_taxel(
     i_slot: int,
     measured_equals_gt: int,
+    filter_links_idx: qd.types.ndarray(),
     ground_truth_timeline: qd.Tensor,
     measured_timeline: qd.Tensor,
     dyn_state: array_class.DynState,
+    collider_state: array_class.ColliderState,
     prefilter_state: ContactPrefilterState,
     dyn_info: array_class.DynInfo,
     rigid_info: array_class.RigidInfo,
@@ -317,6 +317,11 @@ def _kernel_kinematic_taxel(
 ):
     total_n_probes = probes_info.sensor_idx.shape[0]
     n_batches = ground_truth_timeline.shape[1]
+    n_sensors = links_info.links_idx.shape[0]
+
+    # The prefilter of every (env, sensor) pair runs first, and the probe loop below reads it
+    for i_b, i_s in qd.ndrange(n_batches, n_sensors):
+        _func_build_sensor_geom_idx(i_b, i_s, filter_links_idx, collider_state, prefilter_state, links_info)
 
     for i_p, i_b in qd.ndrange(total_n_probes, n_batches):
         i_s = probes_info.sensor_idx[i_p]
@@ -423,9 +428,11 @@ def _kernel_kinematic_taxel(
 @qd.kernel
 def _kernel_contact_depth_probe(
     i_slot: int,
+    filter_links_idx: qd.types.ndarray(),
     ground_truth_timeline: qd.Tensor,
     measured_timeline: qd.Tensor,
     dyn_state: array_class.DynState,
+    collider_state: array_class.ColliderState,
     prefilter_state: ContactPrefilterState,
     dyn_info: array_class.DynInfo,
     collider_info: array_class.ColliderInfo,
@@ -435,6 +442,11 @@ def _kernel_contact_depth_probe(
 ):
     total_n_probes = probes_info.sensor_idx.shape[0]
     n_batches = ground_truth_timeline.shape[1]
+    n_sensors = links_info.links_idx.shape[0]
+
+    # The prefilter of every (env, sensor) pair runs first, and the probe loop below reads it
+    for i_b, i_s in qd.ndrange(n_batches, n_sensors):
+        _func_build_sensor_geom_idx(i_b, i_s, filter_links_idx, collider_state, prefilter_state, links_info)
 
     for i_p, i_b in qd.ndrange(total_n_probes, n_batches):
         i_s = probes_info.sensor_idx[i_p]
@@ -472,9 +484,11 @@ def _kernel_contact_depth_probe(
 # ============================ Raycast / BVH contact-depth path ============================
 
 
-@qd.kernel
-def _kernel_build_sensor_candidate_geom_mask(
-    sensor_candidate_geom_mask: qd.Tensor,
+@qd.func
+def _func_build_sensor_candidate_geom_mask(
+    i_b: int,
+    i_s: int,
+    sensor_candidate_geom_mask: qd.template(),
     collider_state: array_class.ColliderState,
     prefilter_state: ContactPrefilterState,
     links_info: array_class.SensorsLinksInfo,
@@ -489,20 +503,17 @@ def _kernel_build_sensor_candidate_geom_mask(
     surface and pin the reported depth to ``probe_radius``, whatever the pressing object. The counterpart filter is
     already applied while building ``sensor_contacts_idx``, so every listed contact is an allowed one.
     """
-    n_batches = prefilter_state.sensor_n_contacts.shape[0]
-    n_sensors = prefilter_state.sensor_n_contacts.shape[1]
     n_geoms = sensor_candidate_geom_mask.shape[2]
-    for i_b, i_s in qd.ndrange(n_batches, n_sensors):
-        for i_g in range(n_geoms):
-            sensor_candidate_geom_mask[i_b, i_s, i_g] = False
-        link = links_info.links_idx[i_s]
-        n_c = prefilter_state.sensor_n_contacts[i_b, i_s]
-        for i_c_ in range(n_c):
-            i_c = prefilter_state.sensor_contacts_idx[i_b, i_s, i_c_]
-            if collider_state.contact_data.link_a[i_c, i_b] == link:
-                sensor_candidate_geom_mask[i_b, i_s, collider_state.contact_data.geom_b[i_c, i_b]] = True
-            if collider_state.contact_data.link_b[i_c, i_b] == link:
-                sensor_candidate_geom_mask[i_b, i_s, collider_state.contact_data.geom_a[i_c, i_b]] = True
+    for i_g in range(n_geoms):
+        sensor_candidate_geom_mask[i_b, i_s, i_g] = False
+    link = links_info.links_idx[i_s]
+    n_c = prefilter_state.sensor_n_contacts[i_b, i_s]
+    for i_c_ in range(n_c):
+        i_c = prefilter_state.sensor_contacts_idx[i_b, i_s, i_c_]
+        if collider_state.contact_data.link_a[i_c, i_b] == link:
+            sensor_candidate_geom_mask[i_b, i_s, collider_state.contact_data.geom_b[i_c, i_b]] = True
+        if collider_state.contact_data.link_b[i_c, i_b] == link:
+            sensor_candidate_geom_mask[i_b, i_s, collider_state.contact_data.geom_a[i_c, i_b]] = True
 
 
 @qd.func
@@ -666,6 +677,7 @@ def _kernel_contact_depth_probe_bvh(
     i_slot: int,
     env_bvh_idx_a: qd.types.ndarray(),
     env_bvh_idx_b: qd.types.ndarray(),
+    filter_links_idx: qd.types.ndarray(),
     sensor_candidate_geom_mask: qd.Tensor,
     bvh_nodes_a: qd.template(),
     bvh_morton_codes_a: qd.template(),
@@ -674,6 +686,8 @@ def _kernel_contact_depth_probe_bvh(
     ground_truth_timeline: qd.Tensor,
     measured_timeline: qd.Tensor,
     dyn_state: array_class.DynState,
+    collider_state: array_class.ColliderState,
+    prefilter_state: ContactPrefilterState,
     dyn_info: array_class.DynInfo,
     links_info: array_class.SensorsLinksInfo,
     probes_info: ProbesInfo,
@@ -682,6 +696,14 @@ def _kernel_contact_depth_probe_bvh(
 ):
     total_n_probes = probes_info.sensor_idx.shape[0]
     n_batches = ground_truth_timeline.shape[1]
+    n_sensors = links_info.links_idx.shape[0]
+
+    # The prefilter and the candidate mask of every (env, sensor) pair run first, and the probe loop below reads them
+    for i_b, i_s in qd.ndrange(n_batches, n_sensors):
+        _func_build_sensor_contact_idx(i_b, i_s, filter_links_idx, collider_state, prefilter_state, links_info)
+        _func_build_sensor_candidate_geom_mask(
+            i_b, i_s, sensor_candidate_geom_mask, collider_state, prefilter_state, links_info
+        )
 
     for i_p, i_b in qd.ndrange(total_n_probes, n_batches):
         i_s = probes_info.sensor_idx[i_p]
@@ -751,6 +773,7 @@ def _kernel_kinematic_taxel_bvh(
     measured_equals_gt: int,
     env_bvh_idx_a: qd.types.ndarray(),
     env_bvh_idx_b: qd.types.ndarray(),
+    filter_links_idx: qd.types.ndarray(),
     sensor_candidate_geom_mask: qd.Tensor,
     bvh_nodes_a: qd.template(),
     bvh_morton_codes_a: qd.template(),
@@ -759,6 +782,8 @@ def _kernel_kinematic_taxel_bvh(
     ground_truth_timeline: qd.Tensor,
     measured_timeline: qd.Tensor,
     dyn_state: array_class.DynState,
+    collider_state: array_class.ColliderState,
+    prefilter_state: ContactPrefilterState,
     dyn_info: array_class.DynInfo,
     links_info: array_class.SensorsLinksInfo,
     probes_info: ProbesInfo,
@@ -768,6 +793,14 @@ def _kernel_kinematic_taxel_bvh(
 ):
     total_n_probes = probes_info.sensor_idx.shape[0]
     n_batches = ground_truth_timeline.shape[1]
+    n_sensors = links_info.links_idx.shape[0]
+
+    # The prefilter and the candidate mask of every (env, sensor) pair run first, and the probe loop below reads them
+    for i_b, i_s in qd.ndrange(n_batches, n_sensors):
+        _func_build_sensor_contact_idx(i_b, i_s, filter_links_idx, collider_state, prefilter_state, links_info)
+        _func_build_sensor_candidate_geom_mask(
+            i_b, i_s, sensor_candidate_geom_mask, collider_state, prefilter_state, links_info
+        )
 
     for i_p, i_b in qd.ndrange(total_n_probes, n_batches):
         i_s = probes_info.sensor_idx[i_p]
@@ -923,14 +956,13 @@ class ContactDepthProbeSensorArray(
         state = self.sensors_state
         i_slot = int(self._measured_timeline.idx)
         if (self.contact_depth_query or "sdf") == "sdf":
-            _kernel_build_sensor_geom_idx(
-                self.filter_links_idx, solver.collider.collider_state, self.prefilter_state, self.links_info
-            )
             _kernel_contact_depth_probe(
                 i_slot,
+                self.filter_links_idx,
                 state.ground_truth_timeline,
                 state.measured_timeline,
                 solver.dyn_state,
+                solver.collider.collider_state,
                 self.prefilter_state,
                 solver.dyn_info,
                 solver.collider.collider_info,
@@ -939,18 +971,13 @@ class ContactDepthProbeSensorArray(
                 self.sensors_cache_start,
             )
         else:
-            _kernel_build_sensor_contact_idx(
-                self.filter_links_idx, solver.collider.collider_state, self.prefilter_state, self.links_info
-            )
-            _kernel_build_sensor_candidate_geom_mask(
-                self.sensor_candidate_geom_mask, solver.collider.collider_state, self.prefilter_state, self.links_info
-            )
             collision_bvh_contexts = self._raycast.collision_bvh_contexts
             entry_a, entry_b = collision_bvh_contexts[0], collision_bvh_contexts[-1]
             _kernel_contact_depth_probe_bvh(
                 i_slot,
                 entry_a.env_bvh_idx,
                 entry_b.env_bvh_idx,
+                self.filter_links_idx,
                 self.sensor_candidate_geom_mask,
                 entry_a.bvh.nodes,
                 entry_a.bvh.morton_codes,
@@ -959,6 +986,8 @@ class ContactDepthProbeSensorArray(
                 state.ground_truth_timeline,
                 state.measured_timeline,
                 solver.dyn_state,
+                solver.collider.collider_state,
+                self.prefilter_state,
                 solver.dyn_info,
                 self.links_info,
                 self.probes_info,
@@ -1114,15 +1143,14 @@ class KinematicTaxelSensorArray(
         # has a noised sensing radius and no probe has a non-unit measured-branch gain.
         measured_equals_gt = int(not self.has_any_probe_radius_noise and not self.has_any_probe_gain)
         if (self.contact_depth_query or "sdf") == "sdf":
-            _kernel_build_sensor_geom_idx(
-                self.filter_links_idx, solver.collider.collider_state, self.prefilter_state, self.links_info
-            )
             _kernel_kinematic_taxel(
                 i_slot,
                 measured_equals_gt,
+                self.filter_links_idx,
                 state.ground_truth_timeline,
                 state.measured_timeline,
                 solver.dyn_state,
+                solver.collider.collider_state,
                 self.prefilter_state,
                 solver.dyn_info,
                 solver.rigid_info,
@@ -1135,12 +1163,6 @@ class KinematicTaxelSensorArray(
                 eps=gs.EPS,
             )
         else:
-            _kernel_build_sensor_contact_idx(
-                self.filter_links_idx, solver.collider.collider_state, self.prefilter_state, self.links_info
-            )
-            _kernel_build_sensor_candidate_geom_mask(
-                self.sensor_candidate_geom_mask, solver.collider.collider_state, self.prefilter_state, self.links_info
-            )
             collision_bvh_contexts = self._raycast.collision_bvh_contexts
             entry_a, entry_b = collision_bvh_contexts[0], collision_bvh_contexts[-1]
             _kernel_kinematic_taxel_bvh(
@@ -1148,6 +1170,7 @@ class KinematicTaxelSensorArray(
                 measured_equals_gt,
                 entry_a.env_bvh_idx,
                 entry_b.env_bvh_idx,
+                self.filter_links_idx,
                 self.sensor_candidate_geom_mask,
                 entry_a.bvh.nodes,
                 entry_a.bvh.morton_codes,
@@ -1156,6 +1179,8 @@ class KinematicTaxelSensorArray(
                 state.ground_truth_timeline,
                 state.measured_timeline,
                 solver.dyn_state,
+                solver.collider.collider_state,
+                self.prefilter_state,
                 solver.dyn_info,
                 self.links_info,
                 self.probes_info,
