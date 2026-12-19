@@ -1506,8 +1506,8 @@ def test_many_objects_collision(convexify, show_viewer, tol):
             link_names.append(name)
             link_to_obj.append(i_obj)
     max_penetration, crossings = get_genuine_interpenetration(links)
-    # FIXME: Rare thin-shell stem/rim traps exceed 1 mm on 1-2 pairs, a known nonconvex detection limitation.
-    # Bound both the pile-wide 90th-percentile object depth and the single-pair worst case.
+    # FIXME: Rare thin-shell stem/rim traps exceed 1 mm on 1-2 pairs (measured worst case 8.2 mm across CPU/Metal/CUDA),
+    # a known nonconvex detection limitation. Bound both the pile-wide 90th-percentile depth and the worst case.
     assert max_penetration < (1e-3 if convexify else 2e-2)
     if not convexify:
         obj_depth = np.zeros(len(objs))
@@ -1553,8 +1553,9 @@ def test_many_objects_collision(convexify, show_viewer, tol):
 
     # Contacts at zero restitution must dissipate over their lifetime, so net positive contact energy is the
     # solver pumping; contact_data.force acts as -F on link_a and +F on link_b.
-    # FIXME: Both paths pump net positive contact energy over this window, and a single wedged thin-shell pair
-    # can dominate the sum under convexify=False, so bound both the per-object 90th percentile and the total.
+    # FIXME: Both paths pump net positive contact energy over this window, and a single wedged thin-shell pair can
+    # dominate the sum under convexify=False (measured worst case 11.1 J total, 7.3 mJ per-object q90 across
+    # CPU/Metal/CUDA), so bound both the per-object 90th percentile and the total.
     link_contact_energy = np.zeros(scene.rigid_solver.n_links)
     for (i_la, i_lb, _), energy in contact_energy.items():
         if energy > 0.0:

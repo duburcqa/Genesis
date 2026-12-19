@@ -1195,7 +1195,6 @@ def _func_accumulate_curved_slot(
 @qd.func
 def _func_block_scan_coop(
     tid: int,
-    i_buf: int,
     val: int,
     sh_warp_counts: qd.template(),
     BLOCK_DIM: qd.template(),
@@ -1210,15 +1209,16 @@ def _func_block_scan_coop(
         i_warp = tid // WARP_SIZE
         i_lane = tid % WARP_SIZE
         if i_lane == WARP_SIZE - 1:
-            sh_warp_counts[i_buf, i_warp] = warp_total
+            sh_warp_counts[i_warp] = warp_total
         qd.simt.block.sync()
         warp_offset = 0
         block_total = 0
         for w in qd.static(range(N_WARPS)):
-            w_cnt = sh_warp_counts[i_buf, w]
+            w_cnt = sh_warp_counts[w]
             if w < i_warp:
                 warp_offset = warp_offset + w_cnt
             block_total = block_total + w_cnt
+        qd.simt.block.sync()
         res_incl = warp_offset + incl
         res_total = block_total
     return res_incl, res_total
@@ -1227,7 +1227,6 @@ def _func_block_scan_coop(
 @qd.func
 def _func_flush_curved_hits_coop(
     tid: int,
-    i_buf: int,
     i_slot_hit: int,
     hit_pen: float,
     hit_pos: qd.types.vector(3),
@@ -1240,7 +1239,7 @@ def _func_flush_curved_hits_coop(
 ) -> int:
     """Compact and accumulate curved-pass hits in deterministic ascending thread order without float atomics."""
     is_hit = 1 if i_slot_hit >= 0 else 0
-    incl, total_hits = _func_block_scan_coop(tid, i_buf, is_hit, sh_warp_counts, BLOCK_DIM=BLOCK_DIM)
+    incl, total_hits = _func_block_scan_coop(tid, is_hit, sh_warp_counts, BLOCK_DIM=BLOCK_DIM)
     if total_hits > 0:
         if i_slot_hit >= 0:
             i_dst = incl - 1
@@ -1427,10 +1426,8 @@ def _func_curved_verts_pair_loop(
                                                             i_slot_hit, hit_pen, hit_pos, hit_normal, sh_slots
                                                         )
                             if qd.static(is_coop):
-                                i_buf = i_chunk_ & 1
                                 _func_flush_curved_hits_coop(
                                     tid,
-                                    i_buf,
                                     i_slot_hit,
                                     hit_pen,
                                     hit_pos,
@@ -1490,10 +1487,8 @@ def _func_curved_verts_pair_loop(
                                                                 i_slot_hit, hit_pen, hit_pos, hit_normal, sh_slots
                                                             )
                             if qd.static(is_coop):
-                                i_buf = i_chunk_ & 1
                                 _func_flush_curved_hits_coop(
                                     tid,
-                                    i_buf,
                                     i_slot_hit,
                                     hit_pen,
                                     hit_pos,
@@ -1618,10 +1613,8 @@ def _func_curved_verts_pair_loop(
                                                                     i_slot_hit, hit_pen, hit_pos, hit_normal, sh_slots
                                                                 )
                             if qd.static(is_coop):
-                                i_buf = i_chunk_ & 1
                                 _func_flush_curved_hits_coop(
                                     tid,
-                                    i_buf,
                                     i_slot_hit,
                                     hit_pen,
                                     hit_pos,
@@ -1948,10 +1941,9 @@ def _func_curved_faces_pair_loop(
                             # Compact AABB-passing faces deterministically and flush every 2 chunks (at most
                             # 2 * BLOCK_DIM = 128 new entries while n_fw < 128, so 256-entry sh_fw_idx cannot overflow).
                             if qd.static(is_coop):
-                                i_buf = i_chunk_ & 1
                                 fw_val = 1 if is_fw_cand else 0
                                 fw_incl, fw_total = _func_block_scan_coop(
-                                    tid, i_buf, fw_val, sh_warp_counts, BLOCK_DIM=BLOCK_DIM
+                                    tid, fw_val, sh_warp_counts, BLOCK_DIM=BLOCK_DIM
                                 )
                                 if fw_total > 0:
                                     n_fw_base = sh_emit_meta[4]
@@ -1992,10 +1984,8 @@ def _func_curved_faces_pair_loop(
                                                         sdf_info,
                                                     )
                                                 )
-                                            i_buf_fw = i_fw_chunk & 1
                                             n_fw_hits = _func_flush_curved_hits_coop(
                                                 tid,
-                                                i_buf_fw,
                                                 i_slot_hit,
                                                 hit_pen,
                                                 hit_pos_rel,
@@ -2045,11 +2035,8 @@ def _func_curved_faces_pair_loop(
                                     sign_ex = 1.0 if c_ga == i_ga else -1.0
                                     c_normal_in_a = gu.qd_inv_transform_by_quat(sign_ex * c_normal_w, quat_a)
                                     c_cone_bit = 1 << _func_normal_to_cone_26(c_normal_in_a)
-                            i_buf_ex = i_chunk_ & 1
                             ex_val = 1 if is_ex_match else 0
-                            ex_incl, ex_total = _func_block_scan_coop(
-                                tid, i_buf_ex, ex_val, sh_warp_counts, BLOCK_DIM=BLOCK_DIM
-                            )
+                            ex_incl, ex_total = _func_block_scan_coop(tid, ex_val, sh_warp_counts, BLOCK_DIM=BLOCK_DIM)
                             if ex_total > 0:
                                 n_ex_base = sh_emit_meta[3]
                                 if is_ex_match:
@@ -2259,7 +2246,7 @@ def _func_narrowphase_nonconvex_curved(
             sh_slots = qd.simt.block.SharedArray((N_SLOTS, CONTACT_SLOT.STRIDE), gs.qd_float)
             sh_hit_slot = qd.simt.block.SharedArray((BLOCK_DIM,), gs.qd_int)
             sh_hit_data = qd.simt.block.SharedArray((BLOCK_DIM, 7), gs.qd_float)
-            sh_warp_counts = qd.simt.block.SharedArray((2, BLOCK_DIM // 32), gs.qd_int)
+            sh_warp_counts = qd.simt.block.SharedArray((BLOCK_DIM // 32,), gs.qd_int)
             sh_emit_pos = qd.simt.block.SharedArray((MAX_CONTACTS, 3), gs.qd_float)
             sh_emit_idx = qd.simt.block.SharedArray((MAX_CONTACTS,), gs.qd_int)
             sh_emit_meta = qd.simt.block.SharedArray((2,), gs.qd_int)
@@ -2294,7 +2281,7 @@ def _func_narrowphase_nonconvex_curved(
                 sh_slots = qd.Matrix.zero(gs.qd_float, N_SLOTS, CONTACT_SLOT.STRIDE)
                 sh_hit_slot = qd.Vector.zero(gs.qd_int, 1)
                 sh_hit_data = qd.Matrix.zero(gs.qd_float, 1, 7)
-                sh_warp_counts = qd.Matrix.zero(gs.qd_int, 1, 1)
+                sh_warp_counts = qd.Vector.zero(gs.qd_int, 1)
                 sh_emit_pos = qd.Matrix.zero(gs.qd_float, MAX_CONTACTS, 3)
                 sh_emit_idx = qd.Vector.zero(gs.qd_int, MAX_CONTACTS)
                 sh_emit_meta = qd.Vector.zero(gs.qd_int, 2)
@@ -2350,7 +2337,7 @@ def _func_narrowphase_nonconvex_curved(
             sh_slots = qd.simt.block.SharedArray((N_SLOTS, CONTACT_SLOT.STRIDE), gs.qd_float)
             sh_hit_slot = qd.simt.block.SharedArray((BLOCK_DIM,), gs.qd_int)
             sh_hit_data = qd.simt.block.SharedArray((BLOCK_DIM, 7), gs.qd_float)
-            sh_warp_counts = qd.simt.block.SharedArray((2, BLOCK_DIM // 32), gs.qd_int)
+            sh_warp_counts = qd.simt.block.SharedArray((BLOCK_DIM // 32,), gs.qd_int)
             sh_emit_pos = qd.simt.block.SharedArray((MAX_CONTACTS, 3), gs.qd_float)
             sh_emit_idx = qd.simt.block.SharedArray((MAX_CONTACTS,), gs.qd_int)
             # [0]: n_active_cones / n_added, [1]: n_valid / i_c_start, [2]: has_hit / ex_cone_mask,
@@ -2389,7 +2376,7 @@ def _func_narrowphase_nonconvex_curved(
                 sh_slots = qd.Matrix.zero(gs.qd_float, N_SLOTS, CONTACT_SLOT.STRIDE)
                 sh_hit_slot = qd.Vector.zero(gs.qd_int, 1)
                 sh_hit_data = qd.Matrix.zero(gs.qd_float, 1, 7)
-                sh_warp_counts = qd.Matrix.zero(gs.qd_int, 1, 1)
+                sh_warp_counts = qd.Vector.zero(gs.qd_int, 1)
                 sh_emit_pos = qd.Matrix.zero(gs.qd_float, MAX_CONTACTS, 3)
                 sh_emit_idx = qd.Vector.zero(gs.qd_int, MAX_CONTACTS)
                 sh_emit_meta = qd.Vector.zero(gs.qd_int, 5)
