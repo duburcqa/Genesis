@@ -482,7 +482,7 @@ def _func_eval_sub_candidate(
     diag_ja: float,
     is_smooth_ja: bool,
     is_refine_b: bool,
-    is_flat_pair: bool,
+    is_polyhedral_pair: bool,
 ):
     """Evaluate one triangle sub-candidate (Frank-Wolfe minimizer, vertex, or edge-trace corner)."""
     # Sub-candidate slot ranges: 0 is the Frank-Wolfe minimizer, 1..3 the triangle vertices, 4..9 edge-trace witnesses
@@ -533,6 +533,7 @@ def _func_eval_sub_candidate(
     sd_best = 0.0
     normal_best = qd.Vector.zero(gs.qd_float, 3)
     is_bisecting = False
+    is_hi_boundary = True
     is_edge_hit = False
 
     if i_sub == SUB_FW:
@@ -544,7 +545,7 @@ def _func_eval_sub_candidate(
             is_active = True
             is_need_sdf = True
             pos_probe = vert_b
-    elif is_flat_pair and sd_fw < accept_margin and (sd_v0 >= 0.0 or sd_v1 >= 0.0 or sd_v2 >= 0.0):
+    elif is_polyhedral_pair and sd_fw < accept_margin and (sd_v0 >= 0.0 or sd_v1 >= 0.0 or sd_v2 >= 0.0):
         # Trace along the 3 triangle edges in both directions to capture exact edge-edge intersection corners
         i_edge = (i_sub - SUB_EDGE_START) // 2
         i_dir = (i_sub - SUB_EDGE_START) % 2
@@ -687,6 +688,7 @@ def _func_eval_sub_candidate(
                         s_lo = 0.0
                         s_hi = s_max
                         sd_hi = sd_p
+                        is_hi_boundary = not (is_ok_p and normal_p.dot(normal_fw) > EDGE_NORMAL_COS)
                         is_bisecting = True
                 else:
                     if is_ok_p and sd_p < 0.0 and normal_p.dot(normal_fw) > EDGE_NORMAL_COS:
@@ -697,8 +699,9 @@ def _func_eval_sub_candidate(
                     else:
                         s_hi = s_try
                         sd_hi = sd_p
+                        is_hi_boundary = not (is_ok_p and normal_p.dot(normal_fw) > EDGE_NORMAL_COS)
 
-    if is_edge_sub and is_edge_hit:
+    if is_edge_sub and is_edge_hit and is_hi_boundary:
         sub_pos_b = pos_start + s_best * edge_dir
         sub_sd = sd_best
         sub_normal_b = normal_best
@@ -1177,24 +1180,83 @@ def _func_accumulate_curved_slot(
     hit_pos: qd.types.vector(3),
     hit_normal: qd.types.vector(3),
     sh_slots: qd.template(),
-    is_coop: qd.template(),
 ):
     w_hit = hit_pen**2
-    if qd.static(is_coop):
-        qd.atomic_add(sh_slots[i_slot_hit, CONTACT_SLOT.W], w_hit)
-        qd.atomic_max(sh_slots[i_slot_hit, CONTACT_SLOT.PEN], hit_pen)
-        for j in qd.static(range(3)):
-            qd.atomic_add(sh_slots[i_slot_hit, CONTACT_SLOT.POS + j], w_hit * hit_pos[j])
-            qd.atomic_add(sh_slots[i_slot_hit, CONTACT_SLOT.NORMAL + j], w_hit * hit_normal[j])
-    else:
-        sh_slots[i_slot_hit, CONTACT_SLOT.W] = sh_slots[i_slot_hit, CONTACT_SLOT.W] + w_hit
-        if hit_pen > sh_slots[i_slot_hit, CONTACT_SLOT.PEN]:
-            sh_slots[i_slot_hit, CONTACT_SLOT.PEN] = hit_pen
-        for j in qd.static(range(3)):
-            sh_slots[i_slot_hit, CONTACT_SLOT.POS + j] = sh_slots[i_slot_hit, CONTACT_SLOT.POS + j] + w_hit * hit_pos[j]
-            sh_slots[i_slot_hit, CONTACT_SLOT.NORMAL + j] = (
-                sh_slots[i_slot_hit, CONTACT_SLOT.NORMAL + j] + w_hit * hit_normal[j]
-            )
+    sh_slots[i_slot_hit, CONTACT_SLOT.W] = sh_slots[i_slot_hit, CONTACT_SLOT.W] + w_hit
+    if hit_pen > sh_slots[i_slot_hit, CONTACT_SLOT.PEN]:
+        sh_slots[i_slot_hit, CONTACT_SLOT.PEN] = hit_pen
+    for j in qd.static(range(3)):
+        sh_slots[i_slot_hit, CONTACT_SLOT.POS + j] = sh_slots[i_slot_hit, CONTACT_SLOT.POS + j] + w_hit * hit_pos[j]
+        sh_slots[i_slot_hit, CONTACT_SLOT.NORMAL + j] = (
+            sh_slots[i_slot_hit, CONTACT_SLOT.NORMAL + j] + w_hit * hit_normal[j]
+        )
+
+
+@qd.func
+def _func_block_scan_coop(
+    tid: int,
+    i_buf: int,
+    val: int,
+    sh_warp_counts: qd.template(),
+    BLOCK_DIM: qd.template(),
+):
+    """Deterministic inclusive prefix sum and block total across one or more 32-lane warps."""
+    WARP_SIZE = qd.static(32)
+    N_WARPS = qd.static(BLOCK_DIM // WARP_SIZE)
+    incl, warp_total = su.qd_block_scan(val)
+    res_incl = incl
+    res_total = warp_total
+    if qd.static(N_WARPS > 1):
+        i_warp = tid // WARP_SIZE
+        i_lane = tid % WARP_SIZE
+        if i_lane == WARP_SIZE - 1:
+            sh_warp_counts[i_buf, i_warp] = warp_total
+        qd.simt.block.sync()
+        warp_offset = 0
+        block_total = 0
+        for w in qd.static(range(N_WARPS)):
+            w_cnt = sh_warp_counts[i_buf, w]
+            if w < i_warp:
+                warp_offset = warp_offset + w_cnt
+            block_total = block_total + w_cnt
+        res_incl = warp_offset + incl
+        res_total = block_total
+    return res_incl, res_total
+
+
+@qd.func
+def _func_flush_curved_hits_coop(
+    tid: int,
+    i_buf: int,
+    i_slot_hit: int,
+    hit_pen: float,
+    hit_pos: qd.types.vector(3),
+    hit_normal: qd.types.vector(3),
+    sh_slots: qd.template(),
+    sh_hit_slot: qd.template(),
+    sh_hit_data: qd.template(),
+    sh_warp_counts: qd.template(),
+    BLOCK_DIM: qd.template(),
+) -> int:
+    """Compact and accumulate curved-pass hits in deterministic ascending thread order without float atomics."""
+    is_hit = 1 if i_slot_hit >= 0 else 0
+    incl, total_hits = _func_block_scan_coop(tid, i_buf, is_hit, sh_warp_counts, BLOCK_DIM=BLOCK_DIM)
+    if total_hits > 0:
+        if i_slot_hit >= 0:
+            i_dst = incl - 1
+            sh_hit_slot[i_dst] = i_slot_hit
+            sh_hit_data[i_dst, 0] = hit_pen
+            for j in qd.static(range(3)):
+                sh_hit_data[i_dst, 1 + j] = hit_pos[j]
+                sh_hit_data[i_dst, 4 + j] = hit_normal[j]
+        qd.simt.block.sync()
+        if tid == 0:
+            for i_h in range(total_hits):
+                pos_h = qd.Vector([sh_hit_data[i_h, 1 + j] for j in qd.static(range(3))], dt=gs.qd_float)
+                normal_h = qd.Vector([sh_hit_data[i_h, 4 + j] for j in qd.static(range(3))], dt=gs.qd_float)
+                _func_accumulate_curved_slot(sh_hit_slot[i_h], sh_hit_data[i_h, 0], pos_h, normal_h, sh_slots)
+        qd.simt.block.sync()
+    return total_hits
 
 
 @qd.func
@@ -1210,7 +1272,7 @@ def _func_load_curved_vert_pos(i_v_pn: int, collider_info: ColliderInfo) -> qd.t
 
 
 @qd.func
-def _func_commit_curved_vert_hit(
+def _func_eval_curved_vert_hit(
     i_phase: int,
     i_v_pn: int,
     i_ga: int,
@@ -1219,13 +1281,15 @@ def _func_commit_curved_vert_hit(
     pos_b: qd.types.vector(3),
     normal_b: qd.types.vector(3),
     normal_in_jga: qd.types.vector(3),
-    sh_slots: qd.template(),
     dyn_info: DynInfo,
     collider_info: ColliderInfo,
-    is_coop: qd.template(),
 ):
     # Backface rejection cos < 0.25 (~75 deg) filters vertices exiting through the far side of thin features
     VERT_BACKFACE_COS_MAX = qd.static(0.25)
+    i_slot_hit = -1
+    hit_pen = 0.0
+    hit_pos_in_a = qd.Vector.zero(gs.qd_float, 3)
+    hit_normal_in_a = qd.Vector.zero(gs.qd_float, 3)
     vp = qd.Vector(
         [
             collider_info.mesh_pseudonormals.curved_verts_pnormal[0, i_v_pn],
@@ -1238,7 +1302,7 @@ def _func_commit_curved_vert_hit(
         i_slot_hit, hit_pen, hit_pos_in_a, hit_normal_in_a = _func_map_local_vertex_hit(
             i_phase, sd, v_a, pos_b, normal_b, normal_in_jga, dyn_info.geoms.center[i_ga]
         )
-        _func_accumulate_curved_slot(i_slot_hit, hit_pen, hit_pos_in_a, hit_normal_in_a, sh_slots, is_coop=is_coop)
+    return i_slot_hit, hit_pen, hit_pos_in_a, hit_normal_in_a
 
 
 @qd.func
@@ -1246,6 +1310,9 @@ def _func_curved_verts_pair_loop(
     i_sb: int,
     tid: int,
     sh_slots: qd.template(),
+    sh_hit_slot: qd.template(),
+    sh_hit_data: qd.template(),
+    sh_warp_counts: qd.template(),
     sh_emit_pos: qd.template(),
     sh_emit_idx: qd.template(),
     sh_emit_meta: qd.template(),
@@ -1324,6 +1391,10 @@ def _func_curved_verts_pair_loop(
                         plane_n_in_a = R_ab.transpose() @ plane_n_b
                         plane_d0 = trans_ab.dot(plane_n_b)
                         for i_chunk_ in range((n_vchunks + N_WARPS - 1) // N_WARPS):
+                            i_slot_hit = -1
+                            hit_pen = 0.0
+                            hit_pos = qd.Vector.zero(gs.qd_float, 3)
+                            hit_normal = qd.Vector.zero(gs.qd_float, 3)
                             i_vchunk_ = i_chunk_ * N_WARPS + i_warp
                             if i_vchunk_ < n_vchunks:
                                 i_vchunk = i_vchunk_start + i_vchunk_
@@ -1338,7 +1409,7 @@ def _func_curved_verts_pair_loop(
                                             v_a = _func_load_curved_vert_pos(i_v_pn, collider_info)
                                             sd = v_a.dot(plane_n_in_a) + plane_d0
                                             if sd < 0.0:
-                                                _func_commit_curved_vert_hit(
+                                                i_slot_hit, hit_pen, hit_pos, hit_normal = _func_eval_curved_vert_hit(
                                                     i_phase,
                                                     i_v_pn,
                                                     i_ga,
@@ -1347,14 +1418,36 @@ def _func_curved_verts_pair_loop(
                                                     qd.Vector.zero(gs.qd_float, 3),
                                                     plane_n_b,
                                                     plane_n_in_a,
-                                                    sh_slots,
                                                     dyn_info,
                                                     collider_info,
-                                                    is_coop=is_coop,
                                                 )
+                                                if qd.static(not is_coop):
+                                                    if i_slot_hit >= 0:
+                                                        _func_accumulate_curved_slot(
+                                                            i_slot_hit, hit_pen, hit_pos, hit_normal, sh_slots
+                                                        )
+                            if qd.static(is_coop):
+                                i_buf = i_chunk_ & 1
+                                _func_flush_curved_hits_coop(
+                                    tid,
+                                    i_buf,
+                                    i_slot_hit,
+                                    hit_pen,
+                                    hit_pos,
+                                    hit_normal,
+                                    sh_slots,
+                                    sh_hit_slot,
+                                    sh_hit_data,
+                                    sh_warp_counts,
+                                    BLOCK_DIM=BLOCK_DIM,
+                                )
                     elif type_jb == gs.GEOM_TYPE.BOX:
                         box_half_ext = 0.5 * dyn_info.geoms.data[j_gb][:3]
                         for i_chunk_ in range((n_vchunks + N_WARPS - 1) // N_WARPS):
+                            i_slot_hit = -1
+                            hit_pen = 0.0
+                            hit_pos = qd.Vector.zero(gs.qd_float, 3)
+                            hit_normal = qd.Vector.zero(gs.qd_float, 3)
                             i_vchunk_ = i_chunk_ * N_WARPS + i_warp
                             if i_vchunk_ < n_vchunks:
                                 i_vchunk = i_vchunk_start + i_vchunk_
@@ -1377,20 +1470,40 @@ def _func_curved_verts_pair_loop(
                                                 if sd < 0.0 and grad_norm > EPS:
                                                     normal_b = grad_b / grad_norm
                                                     normal_in_jga = R_ab.transpose() @ normal_b
-                                                    _func_commit_curved_vert_hit(
-                                                        i_phase,
-                                                        i_v_pn,
-                                                        i_ga,
-                                                        sd,
-                                                        v_a,
-                                                        pos_b,
-                                                        normal_b,
-                                                        normal_in_jga,
-                                                        sh_slots,
-                                                        dyn_info,
-                                                        collider_info,
-                                                        is_coop=is_coop,
+                                                    i_slot_hit, hit_pen, hit_pos, hit_normal = (
+                                                        _func_eval_curved_vert_hit(
+                                                            i_phase,
+                                                            i_v_pn,
+                                                            i_ga,
+                                                            sd,
+                                                            v_a,
+                                                            pos_b,
+                                                            normal_b,
+                                                            normal_in_jga,
+                                                            dyn_info,
+                                                            collider_info,
+                                                        )
                                                     )
+                                                    if qd.static(not is_coop):
+                                                        if i_slot_hit >= 0:
+                                                            _func_accumulate_curved_slot(
+                                                                i_slot_hit, hit_pen, hit_pos, hit_normal, sh_slots
+                                                            )
+                            if qd.static(is_coop):
+                                i_buf = i_chunk_ & 1
+                                _func_flush_curved_hits_coop(
+                                    tid,
+                                    i_buf,
+                                    i_slot_hit,
+                                    hit_pen,
+                                    hit_pos,
+                                    hit_normal,
+                                    sh_slots,
+                                    sh_hit_slot,
+                                    sh_hit_data,
+                                    sh_warp_counts,
+                                    BLOCK_DIM=BLOCK_DIM,
+                                )
                     else:
                         # Fold diagonal T_mesh_to_sdf (1 / cell_size) into R_ab and trans_ab once per phase, and cull
                         # both chunks and individual vertices against j_gb's exact mesh AABB (clamped to the SDF grid)
@@ -1414,6 +1527,10 @@ def _func_curved_verts_pair_loop(
                         )
 
                         for i_chunk_ in range((n_vchunks + N_WARPS - 1) // N_WARPS):
+                            i_slot_hit = -1
+                            hit_pen = 0.0
+                            hit_pos = qd.Vector.zero(gs.qd_float, 3)
+                            hit_normal = qd.Vector.zero(gs.qd_float, 3)
                             i_vchunk_ = i_chunk_ * N_WARPS + i_warp
                             if i_vchunk_ < n_vchunks:
                                 i_vchunk = i_vchunk_start + i_vchunk_
@@ -1481,20 +1598,40 @@ def _func_curved_verts_pair_loop(
                                                         pos_b = (
                                                             pos_sdf - sdf_info.geoms_info.T_mesh_to_sdf[j_gb][:3, 3]
                                                         ) * cell_size_b
-                                                        _func_commit_curved_vert_hit(
-                                                            i_phase,
-                                                            i_v_pn,
-                                                            i_ga,
-                                                            sd_val,
-                                                            v_a,
-                                                            pos_b,
-                                                            normal_b,
-                                                            normal_in_jga,
-                                                            sh_slots,
-                                                            dyn_info,
-                                                            collider_info,
-                                                            is_coop=is_coop,
+                                                        i_slot_hit, hit_pen, hit_pos, hit_normal = (
+                                                            _func_eval_curved_vert_hit(
+                                                                i_phase,
+                                                                i_v_pn,
+                                                                i_ga,
+                                                                sd_val,
+                                                                v_a,
+                                                                pos_b,
+                                                                normal_b,
+                                                                normal_in_jga,
+                                                                dyn_info,
+                                                                collider_info,
+                                                            )
                                                         )
+                                                        if qd.static(not is_coop):
+                                                            if i_slot_hit >= 0:
+                                                                _func_accumulate_curved_slot(
+                                                                    i_slot_hit, hit_pen, hit_pos, hit_normal, sh_slots
+                                                                )
+                            if qd.static(is_coop):
+                                i_buf = i_chunk_ & 1
+                                _func_flush_curved_hits_coop(
+                                    tid,
+                                    i_buf,
+                                    i_slot_hit,
+                                    hit_pen,
+                                    hit_pos,
+                                    hit_normal,
+                                    sh_slots,
+                                    sh_hit_slot,
+                                    sh_hit_data,
+                                    sh_warp_counts,
+                                    BLOCK_DIM=BLOCK_DIM,
+                                )
 
             if qd.static(is_coop):
                 qd.simt.block.sync()
@@ -1543,17 +1680,18 @@ def _func_eval_curved_face_hit(
     v2_b: qd.types.vector(3),
     phase_sign: float,
     pair_scale: float,
-    sh_slots: qd.template(),
     dyn_state: DynState,
     dyn_info: DynInfo,
     rigid_info: RigidInfo,
     sdf_info: SDFInfo,
-    is_coop: qd.template(),
-) -> bool:
-    """Run Frank-Wolfe on one large triangle in j_gb's local frame and accumulate any penetrating interior hit."""
+):
+    """Run Frank-Wolfe on one large triangle in j_gb's local frame and return any penetrating interior hit."""
     BACKFACE_COS_MAX = qd.static(0.5)
     EPS = rigid_info.EPS[None]
-    is_hit = False
+    i_slot_hit = -1
+    hit_pen = 0.0
+    hit_pos_rel = qd.Vector.zero(gs.qd_float, 3)
+    hit_normal_w = qd.Vector.zero(gs.qd_float, 3)
     is_cand, pos_min, sd_min, grad_min, _, _, _ = _func_fw_triangle_vs_sdf(
         j_gb,
         v0_b,
@@ -1575,7 +1713,7 @@ def _func_eval_curved_face_hit(
             tri_normal_b = triangle_face_normal(v0_b, v1_b, v2_b, EPS)
             if tri_normal_b.dot(normal_b) < BACKFACE_COS_MAX:
                 pos_a = dyn_state.geoms.pos[i_ga, i_b]
-                i_cone, hit_pen_f, proj_u, proj_v, hit_pos_w, hit_normal_w = _func_map_hit_to_cone(
+                i_cone, hit_pen_f, proj_u, proj_v, hit_pos_w, hit_normal_f = _func_map_hit_to_cone(
                     pos_min,
                     sd_min,
                     normal_b,
@@ -1588,11 +1726,11 @@ def _func_eval_curved_face_hit(
                 )
                 i_quad = (1 if proj_u >= 0.0 else 0) * 2 + (1 if proj_v >= 0.0 else 0)
                 # Accumulate offsets from pos_a so fp32 weighted sums stay translation-invariant
-                _func_accumulate_curved_slot(
-                    i_cone * 4 + i_quad, hit_pen_f, hit_pos_w - pos_a, hit_normal_w, sh_slots, is_coop=is_coop
-                )
-                is_hit = True
-    return is_hit
+                i_slot_hit = i_cone * 4 + i_quad
+                hit_pen = hit_pen_f
+                hit_pos_rel = hit_pos_w - pos_a
+                hit_normal_w = hit_normal_f
+    return i_slot_hit, hit_pen, hit_pos_rel, hit_normal_w
 
 
 @qd.func
@@ -1669,6 +1807,9 @@ def _func_curved_faces_pair_loop(
     i_sb: int,
     tid: int,
     sh_slots: qd.template(),
+    sh_hit_slot: qd.template(),
+    sh_hit_data: qd.template(),
+    sh_warp_counts: qd.template(),
     sh_emit_pos: qd.template(),
     sh_emit_idx: qd.template(),
     sh_emit_meta: qd.template(),
@@ -1765,6 +1906,8 @@ def _func_curved_faces_pair_loop(
                         n_face_chunks = (n_large_faces + BLOCK_DIM - 1) // BLOCK_DIM
                         for i_chunk_ in range(n_face_chunks):
                             i_f_large_ = i_chunk_ * BLOCK_DIM + tid
+                            is_fw_cand = False
+                            i_f = -1
                             if i_f_large_ < n_large_faces:
                                 i_f = collider_info.mesh_pseudonormals.large_faces_idx[i_f_large_start + i_f_large_]
                                 fv = dyn_info.faces.verts_idx[i_f]
@@ -1780,10 +1923,9 @@ def _func_curved_faces_pair_loop(
                                     rigid_info.geoms_AABB0[j_gb, 7],
                                 ):
                                     if qd.static(is_coop):
-                                        i_fw_slot = qd.atomic_add(sh_emit_meta[4], 1)
-                                        sh_fw_idx[i_fw_slot] = i_f
+                                        is_fw_cand = True
                                     else:
-                                        if _func_eval_curved_face_hit(
+                                        i_slot_hit, hit_pen, hit_pos_rel, hit_normal_w = _func_eval_curved_face_hit(
                                             i_ga,
                                             j_gb,
                                             i_b,
@@ -1792,47 +1934,80 @@ def _func_curved_faces_pair_loop(
                                             v2_b,
                                             phase_sign,
                                             pair_scale,
-                                            sh_slots,
                                             dyn_state,
                                             dyn_info,
                                             rigid_info,
                                             sdf_info,
-                                            is_coop=False,
-                                        ):
+                                        )
+                                        if i_slot_hit >= 0:
+                                            _func_accumulate_curved_slot(
+                                                i_slot_hit, hit_pen, hit_pos_rel, hit_normal_w, sh_slots
+                                            )
                                             has_hit = 1
 
-                            # Flush compacted AABB-passing faces every 2 chunks (at most 2 * BLOCK_DIM = 128 new
-                            # entries while n_fw < 128, so 256-entry sh_fw_idx cannot overflow).
+                            # Compact AABB-passing faces deterministically and flush every 2 chunks (at most
+                            # 2 * BLOCK_DIM = 128 new entries while n_fw < 128, so 256-entry sh_fw_idx cannot overflow).
                             if qd.static(is_coop):
-                                if (i_chunk_ & 1) == 1 or i_chunk_ == n_face_chunks - 1:
+                                i_buf = i_chunk_ & 1
+                                fw_val = 1 if is_fw_cand else 0
+                                fw_incl, fw_total = _func_block_scan_coop(
+                                    tid, i_buf, fw_val, sh_warp_counts, BLOCK_DIM=BLOCK_DIM
+                                )
+                                if fw_total > 0:
+                                    n_fw_base = sh_emit_meta[4]
+                                    if is_fw_cand:
+                                        sh_fw_idx[n_fw_base + fw_incl - 1] = i_f
                                     qd.simt.block.sync()
+                                    if tid == 0:
+                                        sh_emit_meta[4] = n_fw_base + fw_total
+                                    qd.simt.block.sync()
+                                if (i_chunk_ & 1) == 1 or i_chunk_ == n_face_chunks - 1:
                                     n_fw = sh_emit_meta[4]
                                     if n_fw >= FW_FLUSH_THRESH or (i_chunk_ == n_face_chunks - 1 and n_fw > 0):
                                         for i_fw_chunk in range((n_fw + BLOCK_DIM - 1) // BLOCK_DIM):
+                                            i_slot_hit = -1
+                                            hit_pen = 0.0
+                                            hit_pos_rel = qd.Vector.zero(gs.qd_float, 3)
+                                            hit_normal_w = qd.Vector.zero(gs.qd_float, 3)
                                             i_fw = i_fw_chunk * BLOCK_DIM + tid
                                             if i_fw < n_fw:
-                                                i_f = sh_fw_idx[i_fw]
-                                                fv = dyn_info.faces.verts_idx[i_f]
+                                                i_f_fw = sh_fw_idx[i_fw]
+                                                fv = dyn_info.faces.verts_idx[i_f_fw]
                                                 v0_b = R_ab @ dyn_info.verts.init_pos[fv[0]] + trans_ab
                                                 v1_b = R_ab @ dyn_info.verts.init_pos[fv[1]] + trans_ab
                                                 v2_b = R_ab @ dyn_info.verts.init_pos[fv[2]] + trans_ab
-                                                if _func_eval_curved_face_hit(
-                                                    i_ga,
-                                                    j_gb,
-                                                    i_b,
-                                                    v0_b,
-                                                    v1_b,
-                                                    v2_b,
-                                                    phase_sign,
-                                                    pair_scale,
-                                                    sh_slots,
-                                                    dyn_state,
-                                                    dyn_info,
-                                                    rigid_info,
-                                                    sdf_info,
-                                                    is_coop=True,
-                                                ):
-                                                    sh_emit_meta[2] = 1
+                                                i_slot_hit, hit_pen, hit_pos_rel, hit_normal_w = (
+                                                    _func_eval_curved_face_hit(
+                                                        i_ga,
+                                                        j_gb,
+                                                        i_b,
+                                                        v0_b,
+                                                        v1_b,
+                                                        v2_b,
+                                                        phase_sign,
+                                                        pair_scale,
+                                                        dyn_state,
+                                                        dyn_info,
+                                                        rigid_info,
+                                                        sdf_info,
+                                                    )
+                                                )
+                                            i_buf_fw = i_fw_chunk & 1
+                                            n_fw_hits = _func_flush_curved_hits_coop(
+                                                tid,
+                                                i_buf_fw,
+                                                i_slot_hit,
+                                                hit_pen,
+                                                hit_pos_rel,
+                                                hit_normal_w,
+                                                sh_slots,
+                                                sh_hit_slot,
+                                                sh_hit_data,
+                                                sh_warp_counts,
+                                                BLOCK_DIM=BLOCK_DIM,
+                                            )
+                                            if n_fw_hits > 0 and tid == 0:
+                                                sh_emit_meta[2] = 1
                                         qd.simt.block.sync()
                                         if tid == 0:
                                             sh_emit_meta[4] = 0
@@ -1859,18 +2034,33 @@ def _func_curved_faces_pair_loop(
                         qd.simt.block.sync()
                         for i_chunk_ in range((n_live + BLOCK_DIM - 1) // BLOCK_DIM):
                             i_c = n_contacts_hib + i_chunk_ * BLOCK_DIM + tid
+                            is_ex_match = False
+                            c_cone_bit = 0
                             if i_c < n_contacts:
                                 c_ga = collider_state.contact_data.geom_a_idx[i_c, i_b]
                                 c_gb = collider_state.contact_data.geom_b_idx[i_c, i_b]
                                 if (c_ga == i_ga and c_gb == i_gb) or (c_ga == i_gb and c_gb == i_ga):
-                                    i_ex = qd.atomic_add(sh_emit_meta[3], 1)
+                                    is_ex_match = True
+                                    c_normal_w = collider_state.contact_data.normal[i_c, i_b]
+                                    sign_ex = 1.0 if c_ga == i_ga else -1.0
+                                    c_normal_in_a = gu.qd_inv_transform_by_quat(sign_ex * c_normal_w, quat_a)
+                                    c_cone_bit = 1 << _func_normal_to_cone_26(c_normal_in_a)
+                            i_buf_ex = i_chunk_ & 1
+                            ex_val = 1 if is_ex_match else 0
+                            ex_incl, ex_total = _func_block_scan_coop(
+                                tid, i_buf_ex, ex_val, sh_warp_counts, BLOCK_DIM=BLOCK_DIM
+                            )
+                            if ex_total > 0:
+                                n_ex_base = sh_emit_meta[3]
+                                if is_ex_match:
+                                    i_ex = n_ex_base + ex_incl - 1
                                     if i_ex < MAX_CONTACTS:
                                         sh_emit_idx[i_ex] = i_c
-                                        c_normal_w = collider_state.contact_data.normal[i_c, i_b]
-                                        sign_ex = 1.0 if c_ga == i_ga else -1.0
-                                        c_normal_in_a = gu.qd_inv_transform_by_quat(sign_ex * c_normal_w, quat_a)
-                                        qd.atomic_or(sh_emit_meta[2], 1 << _func_normal_to_cone_26(c_normal_in_a))
-                        qd.simt.block.sync()
+                                        qd.atomic_or(sh_emit_meta[2], c_cone_bit)
+                                qd.simt.block.sync()
+                                if tid == 0:
+                                    sh_emit_meta[3] = n_ex_base + ex_total
+                                qd.simt.block.sync()
                         n_existing = qd.min(sh_emit_meta[3], MAX_CONTACTS)
                         ex_cone_mask = sh_emit_meta[2]
                     else:
@@ -2067,6 +2257,9 @@ def _func_narrowphase_nonconvex_curved(
             is_active = qd.cast(envs_mask[i_sb % B], qd.u1)
         if qd.static(is_coop):
             sh_slots = qd.simt.block.SharedArray((N_SLOTS, CONTACT_SLOT.STRIDE), gs.qd_float)
+            sh_hit_slot = qd.simt.block.SharedArray((BLOCK_DIM,), gs.qd_int)
+            sh_hit_data = qd.simt.block.SharedArray((BLOCK_DIM, 7), gs.qd_float)
+            sh_warp_counts = qd.simt.block.SharedArray((2, BLOCK_DIM // 32), gs.qd_int)
             sh_emit_pos = qd.simt.block.SharedArray((MAX_CONTACTS, 3), gs.qd_float)
             sh_emit_idx = qd.simt.block.SharedArray((MAX_CONTACTS,), gs.qd_int)
             sh_emit_meta = qd.simt.block.SharedArray((2,), gs.qd_int)
@@ -2075,6 +2268,9 @@ def _func_narrowphase_nonconvex_curved(
                     i_sb,
                     tid,
                     sh_slots,
+                    sh_hit_slot,
+                    sh_hit_data,
+                    sh_warp_counts,
                     sh_emit_pos,
                     sh_emit_idx,
                     sh_emit_meta,
@@ -2096,6 +2292,9 @@ def _func_narrowphase_nonconvex_curved(
         else:
             if is_active:
                 sh_slots = qd.Matrix.zero(gs.qd_float, N_SLOTS, CONTACT_SLOT.STRIDE)
+                sh_hit_slot = qd.Vector.zero(gs.qd_int, 1)
+                sh_hit_data = qd.Matrix.zero(gs.qd_float, 1, 7)
+                sh_warp_counts = qd.Matrix.zero(gs.qd_int, 1, 1)
                 sh_emit_pos = qd.Matrix.zero(gs.qd_float, MAX_CONTACTS, 3)
                 sh_emit_idx = qd.Vector.zero(gs.qd_int, MAX_CONTACTS)
                 sh_emit_meta = qd.Vector.zero(gs.qd_int, 2)
@@ -2103,6 +2302,9 @@ def _func_narrowphase_nonconvex_curved(
                     i_sb,
                     tid,
                     sh_slots,
+                    sh_hit_slot,
+                    sh_hit_data,
+                    sh_warp_counts,
                     sh_emit_pos,
                     sh_emit_idx,
                     sh_emit_meta,
@@ -2146,6 +2348,9 @@ def _func_narrowphase_nonconvex_curved(
             is_active = qd.cast(envs_mask[i_sb % B], qd.u1)
         if qd.static(is_coop):
             sh_slots = qd.simt.block.SharedArray((N_SLOTS, CONTACT_SLOT.STRIDE), gs.qd_float)
+            sh_hit_slot = qd.simt.block.SharedArray((BLOCK_DIM,), gs.qd_int)
+            sh_hit_data = qd.simt.block.SharedArray((BLOCK_DIM, 7), gs.qd_float)
+            sh_warp_counts = qd.simt.block.SharedArray((2, BLOCK_DIM // 32), gs.qd_int)
             sh_emit_pos = qd.simt.block.SharedArray((MAX_CONTACTS, 3), gs.qd_float)
             sh_emit_idx = qd.simt.block.SharedArray((MAX_CONTACTS,), gs.qd_int)
             # [0]: n_active_cones / n_added, [1]: n_valid / i_c_start, [2]: has_hit / ex_cone_mask,
@@ -2157,6 +2362,9 @@ def _func_narrowphase_nonconvex_curved(
                     i_sb,
                     tid,
                     sh_slots,
+                    sh_hit_slot,
+                    sh_hit_data,
+                    sh_warp_counts,
                     sh_emit_pos,
                     sh_emit_idx,
                     sh_emit_meta,
@@ -2179,6 +2387,9 @@ def _func_narrowphase_nonconvex_curved(
         else:
             if is_active:
                 sh_slots = qd.Matrix.zero(gs.qd_float, N_SLOTS, CONTACT_SLOT.STRIDE)
+                sh_hit_slot = qd.Vector.zero(gs.qd_int, 1)
+                sh_hit_data = qd.Matrix.zero(gs.qd_float, 1, 7)
+                sh_warp_counts = qd.Matrix.zero(gs.qd_int, 1, 1)
                 sh_emit_pos = qd.Matrix.zero(gs.qd_float, MAX_CONTACTS, 3)
                 sh_emit_idx = qd.Vector.zero(gs.qd_int, MAX_CONTACTS)
                 sh_emit_meta = qd.Vector.zero(gs.qd_int, 5)
@@ -2187,6 +2398,9 @@ def _func_narrowphase_nonconvex_curved(
                     i_sb,
                     tid,
                     sh_slots,
+                    sh_hit_slot,
+                    sh_hit_data,
+                    sh_warp_counts,
                     sh_emit_pos,
                     sh_emit_idx,
                     sh_emit_meta,
@@ -2219,10 +2433,11 @@ def _func_accumulate_refined_slot(
     normal_w: qd.types.vector(3),
     sh_slots: qd.template(),
     sh_slot_score: qd.template(),
-    is_flat_pair: bool,
+    sh_cone_deepest: qd.template(),
+    is_polyhedral_pair: bool,
 ):
-    """Accumulate a refined witness into its 4 diagonal extreme slots (flat pairs) or weighted quadrant slot."""
-    if is_flat_pair:
+    """Accumulate a refined witness into 4 diagonal extreme slots + deepest anchor (polyhedral) or weighted quadrant."""
+    if is_polyhedral_pair:
         i_slot_start = i_cone * 4
         for i_ext in qd.static(range(4)):
             sign_u = -1.0 if i_ext < 2 else 1.0
@@ -2235,6 +2450,11 @@ def _func_accumulate_refined_slot(
                 for j in qd.static(range(3)):
                     sh_slots[i_slot, CONTACT_SLOT.POS + j] = pos_w[j]
                     sh_slots[i_slot, CONTACT_SLOT.NORMAL + j] = normal_w[j]
+        if pen > sh_cone_deepest[i_cone, CONTACT_SLOT.PEN]:
+            sh_cone_deepest[i_cone, CONTACT_SLOT.PEN] = pen
+            for j in qd.static(range(3)):
+                sh_cone_deepest[i_cone, CONTACT_SLOT.POS + j] = pos_w[j]
+                sh_cone_deepest[i_cone, CONTACT_SLOT.NORMAL + j] = normal_w[j]
     else:
         i_quad = (1 if proj_u >= 0.0 else 0) * 2 + (1 if proj_v >= 0.0 else 0)
         i_slot = i_cone * 4 + i_quad
@@ -2260,6 +2480,7 @@ def _func_refined_pair_loop(
     sh_hit_data: qd.template(),
     sh_slots: qd.template(),
     sh_slot_score: qd.template(),
+    sh_cone_deepest: qd.template(),
     sh_emit_pos: qd.template(),
     sh_emit_idx: qd.template(),
     sh_emit_meta: qd.template(),
@@ -2281,7 +2502,10 @@ def _func_refined_pair_loop(
     STACK_MULTI_POP_LIMIT: qd.template(),
     errno: qd.Tensor,
 ):
-    N_SLOTS = qd.static(26 * 4)
+    N_CONES = qd.static(26)
+    N_SLOTS = qd.static(N_CONES * 4)
+    INTERIOR_PEAK_RATIO = qd.static(0.5)
+    DEEPEST_MATCH_RATIO = qd.static(0.99)
     EPS = rigid_info.EPS[None]
     i_split, i_b = i_sb // B, i_sb % B
     n_pairs = qd.min(collider_state.n_broad_pairs[i_b], max_broad_pairs)
@@ -2308,8 +2532,11 @@ def _func_refined_pair_loop(
             pair_scale = func_compute_geom_pair_scale(i_ga, i_gb, dyn_info, rigid_info)
             tol = collider_info.MC_TOLERANCE[None] * pair_scale
             center_a_local = dyn_info.geoms.center[i_ga]
-            is_flat_pair = (pair_flags & int(NONCONVEX_PAIR_FLAG.IS_FLAT_PAIR)) != 0
-            n_subs = 10 if is_flat_pair else 4
+            is_polyhedral_pair = not (
+                _func_is_smooth_primitive(dyn_info.geoms.type[i_ga])
+                or _func_is_smooth_primitive(dyn_info.geoms.type[i_gb])
+            )
+            n_subs = 10 if is_polyhedral_pair else 4
 
             if qd.static(is_coop):
                 for i_chunk_ in range((N_SLOTS + BLOCK_DIM - 1) // BLOCK_DIM):
@@ -2318,12 +2545,18 @@ def _func_refined_pair_loop(
                         sh_slot_score[i_slot] = -1e30
                         for j in qd.static(range(CONTACT_SLOT.STRIDE)):
                             sh_slots[i_slot, j] = 0.0
+                for i_chunk_ in range((N_CONES + BLOCK_DIM - 1) // BLOCK_DIM):
+                    i_cone = i_chunk_ * BLOCK_DIM + tid
+                    if i_cone < N_CONES:
+                        sh_cone_deepest[i_cone, CONTACT_SLOT.PEN] = 0.0
                 qd.simt.block.sync()
             else:
                 for i_slot in range(N_SLOTS):
                     sh_slot_score[i_slot] = -1e30
                     for j in qd.static(range(CONTACT_SLOT.STRIDE)):
                         sh_slots[i_slot, j] = 0.0
+                for i_cone in range(N_CONES):
+                    sh_cone_deepest[i_cone, CONTACT_SLOT.PEN] = 0.0
 
             for i_phase in range(2):
                 j_ga = i_ga if i_phase == 0 else i_gb
@@ -2365,7 +2598,6 @@ def _func_refined_pair_loop(
                         if tid == 0:
                             sh_counts[0] = 0
                             sh_counts[1] = 0
-                            sh_counts[2] = 0
                             if is_direct_faces:
                                 sh_counts[1] = n_faces_ga
                             else:
@@ -2389,6 +2621,11 @@ def _func_refined_pair_loop(
                                 if tid == 0:
                                     sh_counts[0] = i_stack_base
                                 qd.simt.block.sync()
+                                is_leaf_push = False
+                                leaf_face = -1
+                                is_node_push = False
+                                child_right = -1
+                                child_left = -1
                                 if i_node >= 0:
                                     node_min = meshes_trees.tree.nodes_min[0, i_node]
                                     node_max = meshes_trees.tree.nodes_max[0, i_node]
@@ -2406,12 +2643,25 @@ def _func_refined_pair_loop(
                                             i_left = meshes_trees.tree.nodes_left_idx[0, i_node]
                                             if i_left < 0:
                                                 i_leaf = meshes_trees.tree.leaves_idx[0, i_node - leaf_offset]
-                                                i_leaf_write = qd.atomic_add(sh_counts[1], 1)
-                                                sh_leaves[i_leaf_write] = leaf_base + i_leaf
+                                                is_leaf_push = True
+                                                leaf_face = leaf_base + i_leaf
                                             else:
-                                                i_stack_write = qd.atomic_add(sh_counts[0], 2)
-                                                sh_stack[i_stack_write] = meshes_trees.tree.nodes_right_idx[0, i_node]
-                                                sh_stack[i_stack_write + 1] = i_left
+                                                is_node_push = True
+                                                child_right = meshes_trees.tree.nodes_right_idx[0, i_node]
+                                                child_left = i_left
+                                leaf_incl, leaf_total = su.qd_block_scan(1 if is_leaf_push else 0)
+                                stack_incl, stack_total = su.qd_block_scan(2 if is_node_push else 0)
+                                n_leaves_base = sh_counts[1]
+                                if is_leaf_push:
+                                    sh_leaves[n_leaves_base + leaf_incl - 1] = leaf_face
+                                if is_node_push:
+                                    i_stack_write = i_stack_base + stack_incl - 2
+                                    sh_stack[i_stack_write] = child_right
+                                    sh_stack[i_stack_write + 1] = child_left
+                                qd.simt.block.sync()
+                                if tid == 0:
+                                    sh_counts[1] = n_leaves_base + leaf_total
+                                    sh_counts[0] = i_stack_base + stack_total
                                 qd.simt.block.sync()
 
                             n_leaves = sh_counts[1]
@@ -2462,8 +2712,14 @@ def _func_refined_pair_loop(
                                         is_curved_only=False,
                                     )
 
-                                # Compact per-sub-candidate hit queue (<= BLOCK_DIM entries) avoids 32x10 lane-0 scan
+                                # Compact per-sub-candidate hit queue deterministically in ascending lane order
                                 for i_sub in range(n_subs):
+                                    i_cone_hit = -1
+                                    hit_pen = 0.0
+                                    hit_pu = 0.0
+                                    hit_pv = 0.0
+                                    hit_pos_w = qd.Vector.zero(gs.qd_float, 3)
+                                    hit_normal_w = qd.Vector.zero(gs.qd_float, 3)
                                     if is_cand:
                                         i_cone_hit, hit_pen, hit_pu, hit_pv, hit_pos_w, hit_normal_w = (
                                             _func_eval_sub_candidate(
@@ -2500,11 +2756,13 @@ def _func_refined_pair_loop(
                                                 diag_ja,
                                                 is_smooth_ja,
                                                 is_refine_b,
-                                                is_flat_pair,
+                                                is_polyhedral_pair,
                                             )
                                         )
+                                    hit_incl, n_hits = su.qd_block_scan(1 if i_cone_hit >= 0 else 0)
+                                    if n_hits > 0:
                                         if i_cone_hit >= 0:
-                                            i_hit = qd.atomic_add(sh_counts[2], 1)
+                                            i_hit = hit_incl - 1
                                             sh_hit_cone[i_hit] = i_cone_hit
                                             sh_hit_data[i_hit, 0] = hit_pen
                                             sh_hit_data[i_hit, 1] = hit_pu
@@ -2512,32 +2770,31 @@ def _func_refined_pair_loop(
                                             for j in qd.static(range(3)):
                                                 sh_hit_data[i_hit, 3 + j] = hit_pos_w[j]
                                                 sh_hit_data[i_hit, 6 + j] = hit_normal_w[j]
-                                    qd.simt.block.sync()
-                                    if tid == 0:
-                                        n_hits = sh_counts[2]
-                                        for i_hit in range(n_hits):
-                                            pos_h = qd.Vector(
-                                                [sh_hit_data[i_hit, 3 + j] for j in qd.static(range(3))],
-                                                dt=gs.qd_float,
-                                            )
-                                            normal_h = qd.Vector(
-                                                [sh_hit_data[i_hit, 6 + j] for j in qd.static(range(3))],
-                                                dt=gs.qd_float,
-                                            )
-                                            _func_accumulate_refined_slot(
-                                                sh_hit_cone[i_hit],
-                                                sh_hit_data[i_hit, 0],
-                                                sh_hit_data[i_hit, 1],
-                                                sh_hit_data[i_hit, 2],
-                                                pos_h,
-                                                pos_a,
-                                                normal_h,
-                                                sh_slots,
-                                                sh_slot_score,
-                                                is_flat_pair,
-                                            )
-                                        sh_counts[2] = 0
-                                    qd.simt.block.sync()
+                                        qd.simt.block.sync()
+                                        if tid == 0:
+                                            for i_hit in range(n_hits):
+                                                pos_h = qd.Vector(
+                                                    [sh_hit_data[i_hit, 3 + j] for j in qd.static(range(3))],
+                                                    dt=gs.qd_float,
+                                                )
+                                                normal_h = qd.Vector(
+                                                    [sh_hit_data[i_hit, 6 + j] for j in qd.static(range(3))],
+                                                    dt=gs.qd_float,
+                                                )
+                                                _func_accumulate_refined_slot(
+                                                    sh_hit_cone[i_hit],
+                                                    sh_hit_data[i_hit, 0],
+                                                    sh_hit_data[i_hit, 1],
+                                                    sh_hit_data[i_hit, 2],
+                                                    pos_h,
+                                                    pos_a,
+                                                    normal_h,
+                                                    sh_slots,
+                                                    sh_slot_score,
+                                                    sh_cone_deepest,
+                                                    is_polyhedral_pair,
+                                                )
+                                        qd.simt.block.sync()
                     else:
                         if i_tree >= 0:
                             leaf_base = meshes_trees.instances_leaf_base[j_ga]
@@ -2621,7 +2878,7 @@ def _func_refined_pair_loop(
                                                             diag_ja,
                                                             is_smooth_ja,
                                                             is_refine_b,
-                                                            is_flat_pair,
+                                                            is_polyhedral_pair,
                                                         )
                                                     )
                                                     if i_cone_hit >= 0:
@@ -2635,7 +2892,8 @@ def _func_refined_pair_loop(
                                                             hit_normal_w,
                                                             sh_slots,
                                                             sh_slot_score,
-                                                            is_flat_pair,
+                                                            sh_cone_deepest,
+                                                            is_polyhedral_pair,
                                                         )
                                         else:
                                             if n_stack + 2 <= STACK_CAP:
@@ -2645,6 +2903,39 @@ def _func_refined_pair_loop(
 
             if qd.static(is_coop):
                 qd.simt.block.sync()
+            if is_polyhedral_pair:
+                for i_chunk_ in range((N_CONES + BLOCK_DIM - 1) // BLOCK_DIM):
+                    i_cone = i_chunk_ * BLOCK_DIM + tid
+                    if i_cone < N_CONES:
+                        pen_deep = sh_cone_deepest[i_cone, CONTACT_SLOT.PEN]
+                        if pen_deep > 0.0:
+                            i_slot_start = i_cone * 4
+                            max_ext_pen = 0.0
+                            min_ext_pen = pen_deep
+                            i_ext_replace = 0
+                            for i_ext in qd.static(range(4)):
+                                p_e = sh_slots[i_slot_start + i_ext, CONTACT_SLOT.PEN]
+                                if p_e > max_ext_pen:
+                                    max_ext_pen = p_e
+                                if p_e < min_ext_pen:
+                                    min_ext_pen = p_e
+                                    i_ext_replace = i_ext
+                            if max_ext_pen < DEEPEST_MATCH_RATIO * pen_deep:
+                                i_dst = i_slot_start + i_ext_replace
+                                if max_ext_pen < INTERIOR_PEAK_RATIO * pen_deep:
+                                    for i_ext in qd.static(range(4)):
+                                        sh_slots[i_slot_start + i_ext, CONTACT_SLOT.PEN] = 0.0
+                                    i_dst = i_slot_start
+                                sh_slots[i_dst, CONTACT_SLOT.PEN] = pen_deep
+                                for j in qd.static(range(3)):
+                                    sh_slots[i_dst, CONTACT_SLOT.POS + j] = sh_cone_deepest[
+                                        i_cone, CONTACT_SLOT.POS + j
+                                    ]
+                                    sh_slots[i_dst, CONTACT_SLOT.NORMAL + j] = sh_cone_deepest[
+                                        i_cone, CONTACT_SLOT.NORMAL + j
+                                    ]
+                if qd.static(is_coop):
+                    qd.simt.block.sync()
             _func_emit_slot_contacts(
                 i_ga,
                 i_gb,
@@ -2670,7 +2961,7 @@ def _func_refined_pair_loop(
                 is_local_a_frame=False,
                 is_coop=is_coop,
                 BLOCK_DIM=BLOCK_DIM,
-                is_weighted=not is_flat_pair,
+                is_weighted=not is_polyhedral_pair,
                 errno=errno,
             )
             if qd.static(is_coop):
@@ -2696,7 +2987,8 @@ def _func_narrowphase_nonconvex_refined(
 
     Matches CPU and GPU up to floating-point rounding and tie-breaking among equal extreme scores.
     """
-    N_SLOTS = qd.static(26 * 4)
+    N_CONES = qd.static(26)
+    N_SLOTS = qd.static(N_CONES * 4)
     MAX_CONTACTS = qd.static(
         collider_config.max_contacts_per_nonconvex_pair if rigid_config.enable_multi_contact else 1
     )
@@ -2730,12 +3022,13 @@ def _func_narrowphase_nonconvex_refined(
         if qd.static(is_coop):
             sh_stack = qd.simt.block.SharedArray((STACK_CAP,), gs.qd_int)
             sh_leaves = qd.simt.block.SharedArray((LEAF_CAP,), gs.qd_int)
-            # [0]: stack size, [1]: queued leaf count, [2]: compact hit count for current sub-candidate
-            sh_counts = qd.simt.block.SharedArray((3,), gs.qd_int)
+            # [0]: stack size, [1]: queued leaf count
+            sh_counts = qd.simt.block.SharedArray((2,), gs.qd_int)
             sh_hit_cone = qd.simt.block.SharedArray((BLOCK_DIM,), gs.qd_int)
             sh_hit_data = qd.simt.block.SharedArray((BLOCK_DIM, 9), gs.qd_float)
             sh_slots = qd.simt.block.SharedArray((N_SLOTS, CONTACT_SLOT.STRIDE), gs.qd_float)
             sh_slot_score = qd.simt.block.SharedArray((N_SLOTS,), gs.qd_float)
+            sh_cone_deepest = qd.simt.block.SharedArray((N_CONES, CONTACT_SLOT.STRIDE), gs.qd_float)
             sh_emit_pos = qd.simt.block.SharedArray((MAX_CONTACTS, 3), gs.qd_float)
             sh_emit_idx = qd.simt.block.SharedArray((MAX_CONTACTS,), gs.qd_int)
             sh_emit_meta = qd.simt.block.SharedArray((2,), gs.qd_int)
@@ -2750,6 +3043,7 @@ def _func_narrowphase_nonconvex_refined(
                     sh_hit_data,
                     sh_slots,
                     sh_slot_score,
+                    sh_cone_deepest,
                     sh_emit_pos,
                     sh_emit_idx,
                     sh_emit_meta,
@@ -2775,11 +3069,12 @@ def _func_narrowphase_nonconvex_refined(
             if is_active:
                 sh_stack = qd.Vector.zero(gs.qd_int, STACK_CAP)
                 sh_leaves = qd.Vector.zero(gs.qd_int, 1)
-                sh_counts = qd.Vector.zero(gs.qd_int, 3)
+                sh_counts = qd.Vector.zero(gs.qd_int, 2)
                 sh_hit_cone = qd.Vector.zero(gs.qd_int, 1)
                 sh_hit_data = qd.Matrix.zero(gs.qd_float, 1, 9)
                 sh_slots = qd.Matrix.zero(gs.qd_float, N_SLOTS, CONTACT_SLOT.STRIDE)
                 sh_slot_score = qd.Vector.zero(gs.qd_float, N_SLOTS)
+                sh_cone_deepest = qd.Matrix.zero(gs.qd_float, N_CONES, CONTACT_SLOT.STRIDE)
                 sh_emit_pos = qd.Matrix.zero(gs.qd_float, MAX_CONTACTS, 3)
                 sh_emit_idx = qd.Vector.zero(gs.qd_int, MAX_CONTACTS)
                 sh_emit_meta = qd.Vector.zero(gs.qd_int, 2)
@@ -2793,6 +3088,7 @@ def _func_narrowphase_nonconvex_refined(
                     sh_hit_data,
                     sh_slots,
                     sh_slot_score,
+                    sh_cone_deepest,
                     sh_emit_pos,
                     sh_emit_idx,
                     sh_emit_meta,
