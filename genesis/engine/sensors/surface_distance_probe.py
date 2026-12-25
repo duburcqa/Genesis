@@ -124,10 +124,10 @@ class TriangleMeshBVH(BVHMetadata):
     # The closest-point query of the probes of the class, built with the trees
     closest_query: ClosestTriangle | None = None
 
-    def append_sensor(self, track_link_idx: np.ndarray, solver: "RigidSolver") -> None:
+    def append_sensor(self, tracked_links_idx: tuple[int, ...], solver: "RigidSolver") -> None:
         """Append the trees of one sensor, one per tracked link with triangles, in the frame of that link."""
         links_idx, trees_aabb_min, trees_aabb_max = [], [], []
-        for link_idx in track_link_idx.tolist():
+        for link_idx in tracked_links_idx:
             geoms_mesh = get_geoms_mesh(solver.links[link_idx], prefer_visual=False)
             if not geoms_mesh:
                 continue
@@ -142,7 +142,7 @@ class TriangleMeshBVH(BVHMetadata):
     def build_closest_query(self, n_probes: int, n_envs: int) -> None:
         """Build the trees and their triangles and the closest-point query of the probes of the class."""
         self.build()
-        triangles = TreeTriangles(sizes=dict(tree_triangles=sum([len(verts) for verts in self.trees_tri_verts])))
+        triangles = TreeTriangles(sizes=dict(tree_triangles=sum(len(verts) for verts in self.trees_tri_verts)))
         if self.trees_tri_verts:
             triangles.verts.from_numpy(np.concatenate(self.trees_tri_verts))
         self.trees_tri_verts.clear()
@@ -186,11 +186,7 @@ def _func_surface_distance_probe_bvh(
         probe_pos = gu.qd_transform_by_trans_quat(probes_info.positions[i_p], link_pos, link_quat)
 
         radius_gt = probes_info.radii[i_p]
-        radius_m = radius_gt
-        if probes_info.radii_noise[i_p] > eps:
-            radius_m = func_noised_probe_radius(
-                i_p, i_b, radius_gt, probes_info.radii_noise[i_p], rng_seed, rng_step, eps
-            )
+        radius_m = func_noised_probe_radius(i_p, i_b, radius_gt, probes_info.radii_noise[i_p], rng_seed, rng_step, eps)
         radius = qd.max(radius_gt, radius_m)
 
         point = probe_pos
@@ -348,7 +344,7 @@ class SurfaceDistanceProbeSensorArray(
             tracked_links_idx = _resolve_link_selectors(self.solver, sensor.entity, sensor.options.track_link_idx)
             # Build the per-(sensor, tracked-link) triangle BVH in link-local frame. Rigid links do not deform,
             # so this is a one-shot scene-build cost; per-step queries traverse the static structure.
-            self.bvh.append_sensor(np.asarray(tracked_links_idx, dtype=gs.np_int), self.solver)
+            self.bvh.append_sensor(tracked_links_idx, self.solver)
 
         self.bvh.build_closest_query(self.total_n_probes, self.n_envs_)
 
@@ -400,7 +396,6 @@ class SurfaceDistanceProbeSensorArray(
         super().step()
 
     def _update_current_timestep_data(self, ground_truth_slot_0: torch.Tensor, measured_slot_0: torch.Tensor) -> None:
-        i_slot = self._tl_cursor.idx
         _kernel_surface_distance_probe_bvh(
             self._rng_seed,
             self.surface_state,
@@ -412,16 +407,7 @@ class SurfaceDistanceProbeSensorArray(
             self.bvh.closest_query,
             eps=gs.EPS,
         )
-        if gs.use_zerocopy:
-            if gs.backend == gs.metal:
-                qd.sync()
-        else:
-            ground_truth_slot_0.copy_(
-                qd_to_torch(self.surface_state.ground_truth_timeline, None, i_slot, keepdim=False, transpose=True)
-            )
-            measured_slot_0.copy_(
-                qd_to_torch(self.surface_state.measured_timeline, None, i_slot, keepdim=False, transpose=True)
-            )
+        self._read_probe_timelines(ground_truth_slot_0, measured_slot_0)
 
     def get_nearest_points(
         self,
