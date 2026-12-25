@@ -1503,21 +1503,22 @@ class SensorArray(CheckpointMixin, TrackableMixin, BuildableMixin, BatchedMixin,
         self._step_counters.rng_step.fill(0)
         self._sync_step_counters_to_device()
 
+    @staticmethod
     def _iter_field_items(
-        self,
         prefix: str,
         kind: DataKind,
-        view_leaves: tuple[torch.Tensor | None, ...],
+        leaves: tuple[torch.Tensor | TensorRingBuffer | None, ...],
         data_cls: type | None,
-        *,
-        is_ring: bool = False,
-    ) -> Iterator[DataItem]:
+    ) -> Iterator[ArrayItem]:
         names = data_cls._fields if data_cls is not None else ("",)
-        for field_name, view_leaf in zip(names, view_leaves):
-            if view_leaf is None:
+        for field_name, leaf in zip(names, leaves, strict=True):
+            if leaf is None:
                 continue
-            item_name = f"{prefix}.{field_name}" if field_name else prefix
-            yield ArrayItem(item_name, kind, view_leaf, envs_axis=1 if is_ring else 0)
+            name = f"{prefix}.{field_name}" if field_name else prefix
+            if isinstance(leaf, TensorRingBuffer):
+                yield ArrayItem(name, kind, leaf.buffer, envs_axis=1)
+            else:
+                yield ArrayItem(name, kind, leaf, envs_axis=0)
 
     @property
     def data(self) -> Iterator[DataItem | ConfigItem]:
@@ -1534,34 +1535,16 @@ class SensorArray(CheckpointMixin, TrackableMixin, BuildableMixin, BatchedMixin,
         int_kind = DataKind.SCRATCH if self._m_ret_rings is not None else DataKind.STATE
         yield from self._iter_field_items("intermediate_cache", int_kind, self._int_leaves, self._int_data_cls)
         yield from self._iter_field_items(
-            "ground_truth_timeline",
-            DataKind.STATE,
-            tuple(None if r is None else r.buffer for r in self._gt_tl_rings),
-            self._int_data_cls,
-            is_ring=True,
+            "ground_truth_timeline", DataKind.STATE, self._gt_tl_rings, self._int_data_cls
         )
-        yield from self._iter_field_items(
-            "measured_timeline",
-            DataKind.STATE,
-            tuple(None if r is None else r.buffer for r in self._m_tl_rings),
-            self._int_data_cls,
-            is_ring=True,
-        )
+        yield from self._iter_field_items("measured_timeline", DataKind.STATE, self._m_tl_rings, self._int_data_cls)
         yield ScalarItem("timeline_cursor", DataKind.STATE, self._tl_cursor, "idx")
         if self._m_ret_rings is not None:
             yield from self._iter_field_items(
-                "ground_truth_return_timeline",
-                DataKind.STATE,
-                tuple(None if r is None else r.buffer for r in self._gt_ret_rings),
-                self._ret_data_cls,
-                is_ring=True,
+                "ground_truth_return_timeline", DataKind.STATE, self._gt_ret_rings, self._ret_data_cls
             )
             yield from self._iter_field_items(
-                "measured_return_timeline",
-                DataKind.STATE,
-                tuple(None if r is None else r.buffer for r in self._m_ret_rings),
-                self._ret_data_cls,
-                is_ring=True,
+                "measured_return_timeline", DataKind.STATE, self._m_ret_rings, self._ret_data_cls
             )
             yield from self._iter_field_items("return_cache", DataKind.STATE, self._ret_leaves, self._ret_data_cls)
             assert self._ret_cursor is not None
@@ -1576,13 +1559,10 @@ class SensorArray(CheckpointMixin, TrackableMixin, BuildableMixin, BatchedMixin,
         return_slot_idx = -1 if self._ret_cursor is None else self._ret_cursor.idx
         _kernel_set_step_counters(self._tl_cursor.idx, return_slot_idx, self._step_counters, advance_rng)
 
-    def _advance_host_counters(self) -> None:
+    def _finish_graph_step(self) -> None:
         self._tl_cursor.idx = (self._tl_cursor.idx + 1) % self._tl_depth
         if self._ret_cursor is not None:
             self._ret_cursor.idx = (self._ret_cursor.idx + 1) % self._ret_depth
-
-    def _finish_graph_step(self) -> None:
-        self._advance_host_counters()
         if gs.backend == gs.metal:
             self._needs_metal_sync = True
         self.changelog.commit()
@@ -1703,7 +1683,49 @@ class SensorArray(CheckpointMixin, TrackableMixin, BuildableMixin, BatchedMixin,
         """Reset the sensors of the type in the given environments, clearing every cache and ring."""
         self._sync_metal_after_graph()
         self._check_envs_idx(envs_idx)
-        self._fill_caches(envs_idx, self._reset_value)
+        if not self.has_ring_pipeline:
+            return
+
+        value = self._reset_value
+        envs_mask = indices_to_mask(envs_idx)
+        ring_mask = (slice(None), *envs_mask)
+        # Without a return timeline the output aliases the intermediate cache.
+        caches = (self._gt_leaves, self._int_leaves)
+        if self._m_ret_rings is not None:
+            caches += (self._ret_leaves,)
+        for leaves in caches:
+            for leaf in leaves:
+                if leaf is not None:
+                    assign_indexed_tensor(leaf, envs_mask, value)
+        for rings in (self._gt_tl_rings, self._m_tl_rings, self._gt_ret_rings, self._m_ret_rings):
+            if rings is not None:
+                for ring in rings:
+                    if ring is not None:
+                        assign_indexed_tensor(ring.buffer, ring_mask, value)
+
+        if gs.use_zerocopy:
+            if gs.backend == gs.metal and (
+                self._has_any_qd_storage
+                or any(p is not None for p in self._pipe_states)
+                or any(p is not None for p in self._ret_bool_states)
+            ):
+                torch.mps.synchronize()
+        elif self._has_any_qd_storage:
+            # The Torch caches and the Quadrants fields have separate storage.
+            envs_idx_ = self.sanitize_envs_idx(envs_idx)
+            if isinstance(value, torch.Tensor):
+                value = value.contiguous()
+                fill_field, fill_ring = _kernel_fill_field_per_elem, _kernel_fill_ring_per_elem
+            else:
+                fill_field, fill_ring = _kernel_fill_field_scalar, _kernel_fill_ring_scalar
+            for fields, fill in (
+                (self._gt_raws, fill_field),
+                (self._gt_tl_raws, fill_ring),
+                (self._m_tl_raws, fill_ring),
+            ):
+                for target in fields:
+                    if target is not None:
+                        fill(envs_idx_, value, target)
 
     def _fill_qd_field(self, target: qd.Tensor, envs_idx: IndexType | None, value: float | torch.Tensor) -> None:
         """Fill a per-environment Quadrants field through its zero-copy view or a kernel."""
@@ -1711,59 +1733,11 @@ class SensorArray(CheckpointMixin, TrackableMixin, BuildableMixin, BatchedMixin,
             view = qd_to_torch(target, transpose=True, copy=False)
             assign_indexed_tensor(view, indices_to_mask(envs_idx), value)
             return
-        envs_idx_san = self.sanitize_envs_idx(envs_idx)
+        envs_idx_ = self.sanitize_envs_idx(envs_idx)
         if isinstance(value, torch.Tensor):
-            _kernel_fill_field_per_elem(envs_idx_san, value.contiguous(), target)
+            _kernel_fill_field_per_elem(envs_idx_, value.contiguous(), target)
         else:
-            _kernel_fill_field_scalar(envs_idx_san, float(value), target)
-
-    def _fill_qd_ring(self, target: qd.Tensor, envs_idx: IndexType | None, value: float | torch.Tensor) -> None:
-        """Fill a per-environment Quadrants ring through its zero-copy view or a kernel."""
-        if gs.use_zerocopy:
-            view = qd_to_torch(target, transpose=True, copy=False).transpose(0, 1)
-            assign_indexed_tensor(view, indices_to_mask(None, envs_idx), value)
-            return
-        envs_idx_san = self.sanitize_envs_idx(envs_idx)
-        if isinstance(value, torch.Tensor):
-            _kernel_fill_ring_per_elem(envs_idx_san, value.contiguous(), target)
-        else:
-            _kernel_fill_ring_scalar(envs_idx_san, float(value), target)
-
-    def _fill_caches(self, envs_idx: IndexType | None, value: float | torch.Tensor) -> None:
-        """Fill every cache and ring of the given environments with a value, broadcast against the elements."""
-        if not self.has_ring_pipeline:
-            return
-        envs_mask = indices_to_mask(envs_idx)
-        ring_mask = indices_to_mask(None, envs_idx)
-        for leaves in (
-            self._gt_leaves,
-            self._int_leaves,
-            *((self._ret_leaves,) if self._m_ret_rings is not None else ()),
-        ):
-            for leaf in leaves:
-                if leaf is not None:
-                    leaf[envs_mask] = value
-        for rings in (self._gt_tl_rings, self._m_tl_rings, self._gt_ret_rings, self._m_ret_rings):
-            if rings is not None:
-                for leaf_ring in rings:
-                    if leaf_ring is not None:
-                        leaf_ring.buffer[ring_mask] = value
-        if (
-            self._has_any_qd_storage
-            or any(p is not None for p in self._pipe_states)
-            or any(p is not None for p in self._ret_bool_states)
-        ):
-            if gs.use_zerocopy:
-                if gs.backend == gs.metal:
-                    torch.mps.synchronize()
-            elif self._has_any_qd_storage:
-                for raw in self._gt_raws:
-                    if raw is not None:
-                        self._fill_qd_field(raw, envs_idx, value)
-                for raw_rings in (self._gt_tl_raws, self._m_tl_raws):
-                    for raw in raw_rings:
-                        if raw is not None:
-                            self._fill_qd_ring(raw, envs_idx, value)
+            _kernel_fill_field_scalar(envs_idx_, value, target)
 
     def destroy(self) -> None:
         """Release the resources of the type when the scene is destroyed."""
@@ -1887,98 +1861,53 @@ class SensorArray(CheckpointMixin, TrackableMixin, BuildableMixin, BatchedMixin,
             out_leaves.append(leaf)
         return self._wrap(tuple(out_leaves), self._ret_data_cls)
 
-    def _sanitize_field_indices(
-        self, n_items: int, items_idx: IndexType | None, envs_idx: IndexType | None
-    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
-        """Sanitize item and environment selections for non-zero-copy kernel fallbacks."""
-        is_scalar_item = isinstance(items_idx, (int, np.integer))
-        if is_scalar_item:
-            idx = int(items_idx)
-            if not -n_items <= idx < n_items:
-                gs.raise_exception(f"`sensors_idx` out of range: {items_idx} not in [{-n_items}, {n_items}).")
-            items_idx_san = torch.tensor([idx % n_items], dtype=gs.tc_int, device=gs.device)
-        else:
-            items_idx_san = sanitize_index(items_idx, -1, n_items, 0, "sensors_idx")
-        return items_idx_san, self.sanitize_envs_idx(envs_idx), is_scalar_item
-
-    @staticmethod
-    def _write_torch_field(
-        value: LaxFArrayType,
-        target: torch.Tensor,
-        items_idx: IndexType | None,
-        envs_idx: IndexType | None,
-    ) -> None:
-        """Write into a per-environment batch-first Torch tensor or zero-copy view."""
-        n_items = target.shape[1]
-        n_trailing = target.ndim - 2
-        is_scalar_env = isinstance(envs_idx, (int, np.integer))
-        is_scalar_item = isinstance(items_idx, (int, np.integer))
-        if is_scalar_item and not -n_items <= int(items_idx) < n_items:
-            gs.raise_exception(f"`sensors_idx` out of range: {items_idx} not in [{-n_items}, {n_items}).")
-        dim_names = (
-            *(() if is_scalar_env else ("envs_idx",)),
-            *(() if is_scalar_item else ("sensors_idx",)),
-            *("" for _ in range(n_trailing)),
-        )
-        assign_indexed_tensor(target, indices_to_mask(envs_idx, items_idx, keepdim=False), value, dim_names)
-
-    def _write_qd_field(
-        self,
-        value: LaxFArrayType,
-        target: qd.Tensor,
-        items_idx: IndexType | None,
-        envs_idx: IndexType | None,
-    ) -> None:
-        """Write into a per-environment Quadrants field via zero-copy view or fallback kernel.
-
-        On Metal, the caller flushes ``torch.mps.synchronize()`` once after a batch of zero-copy writes.
-        """
-        if gs.use_zerocopy:
-            view = qd_to_torch(target, transpose=True, copy=False)
-            self._write_torch_field(value, view, items_idx, envs_idx)
-            return
-        elem_shape = target.element_shape if isinstance(target, (qd.VectorTensor, qd.MatrixTensor)) else ()
-        is_scalar_env = isinstance(envs_idx, (int, np.integer))
-        items_idx_san, envs_idx_san, is_scalar_item = self._sanitize_field_indices(target.shape[0], items_idx, envs_idx)
-        dim_names = (
-            *(() if is_scalar_env else ("envs_idx",)),
-            *(() if is_scalar_item else ("sensors_idx",)),
-            *("" for _ in range(len(elem_shape))),
-        )
-        target_shape = (
-            *(() if is_scalar_env else (len(envs_idx_san),)),
-            *(() if is_scalar_item else (len(items_idx_san),)),
-            *elem_shape,
-        )
-        values = broadcast_tensor(value, gs.tc_float, target_shape, dim_names)
-        if is_scalar_env:
-            values = values.unsqueeze(0)
-        if is_scalar_item:
-            values = values.unsqueeze(1)
-        items_idx_san, (values,) = drop_repeated_index(
-            items_idx, items_idx_san, (values,), axis=1, max_size=target.shape[0]
-        )
-        envs_idx_san, (values,) = drop_repeated_index(envs_idx, envs_idx_san, (values,), axis=0, max_size=self.n_envs_)
-        _kernel_set_field(items_idx_san, envs_idx_san, values.contiguous(), target)
-
     def _set_field(
         self,
         value: LaxFArrayType,
         target: torch.Tensor | qd.Tensor,
-        sensors_idx: IndexType | None = None,
-        envs_idx: IndexType | None = None,
-        *,
-        col_idx: IndexType | None = None,
+        items_idx: IndexType | None,
+        envs_idx: IndexType | None,
     ) -> None:
-        """Write into selected items of a per-environment table and record a model change."""
+        """Write selected sensors or probes and record the affected environments."""
         self._check_envs_idx(envs_idx)
-        target_idx = (slice(None) if sensors_idx is None else sensors_idx) if col_idx is None else col_idx
-        if isinstance(target, torch.Tensor):
-            self._write_torch_field(value, target, target_idx, envs_idx)
+        is_torch = isinstance(target, torch.Tensor)
+        if is_torch:
+            n_items = target.shape[1]
+            elem_shape = target.shape[2:]
         else:
-            self._write_qd_field(value, target, target_idx, envs_idx)
-            if gs.use_zerocopy and gs.backend == gs.metal:
+            n_items = target.shape[0]
+            elem_shape = target.element_shape if isinstance(target, (qd.VectorTensor, qd.MatrixTensor)) else ()
+        is_scalar_env = isinstance(envs_idx, (int, np.integer))
+        is_scalar_item = isinstance(items_idx, (int, np.integer))
+        if is_scalar_item and not -n_items <= items_idx < n_items:
+            gs.raise_exception(f"`sensors_idx` out of range: {items_idx} not in [{-n_items}, {n_items}).")
+        dim_names = (
+            *(() if is_scalar_env else ("envs_idx",)),
+            *(() if is_scalar_item else ("sensors_idx",)),
+            *("" for _ in elem_shape),
+        )
+        if is_torch or gs.use_zerocopy:
+            view = target if is_torch else qd_to_torch(target, transpose=True, copy=False)
+            mask = indices_to_mask(envs_idx, items_idx, keepdim=False)
+            assign_indexed_tensor(view, mask, value, dim_names)
+            if not is_torch and gs.backend == gs.metal:
                 torch.mps.synchronize()
+        else:
+            items_idx_ = sanitize_index(items_idx, -1, n_items, 0, "sensors_idx")
+            envs_idx_ = self.sanitize_envs_idx(envs_idx)
+            target_shape = (
+                *(() if is_scalar_env else (len(envs_idx_),)),
+                *(() if is_scalar_item else (len(items_idx_),)),
+                *elem_shape,
+            )
+            values = broadcast_tensor(value, gs.tc_float, target_shape, dim_names)
+            if is_scalar_env:
+                values = values.unsqueeze(0)
+            if is_scalar_item:
+                values = values.unsqueeze(1)
+            items_idx_, (values,) = drop_repeated_index(items_idx, items_idx_, (values,), axis=1, max_size=n_items)
+            envs_idx_, (values,) = drop_repeated_index(envs_idx, envs_idx_, (values,), axis=0, max_size=self.n_envs_)
+            _kernel_set_field(items_idx_, envs_idx_, values.contiguous(), target)
         self.changelog.add(StateChange.MODEL, envs_idx=envs_idx)
 
     def set_jitter(
@@ -2019,7 +1948,7 @@ class SensorArray(CheckpointMixin, TrackableMixin, BuildableMixin, BatchedMixin,
         col_idx = slice(resolved[0], resolved[0] + 1) if isinstance(sensors_idx, (int, np.integer)) else sensors_idx
         jitter_ts = jitter_np / self._dt
         jitter_target = self._delay_info.jitter_ts if self._delay_info is not None else self.jitter_ts
-        self._set_field(jitter_ts, jitter_target, sensors_idx, envs_idx, col_idx=col_idx)
+        self._set_field(jitter_ts, jitter_target, col_idx, envs_idx)
         if np.any(jitter_ts > gs.EPS):
             self.has_any_jitter = True
         else:
@@ -2347,7 +2276,6 @@ class SimpleSensorArray(SensorArray[OptionsT, DataT]):
     @property
     def data(self) -> Iterator[DataItem | ConfigItem]:
         yield from super().data
-        names = self._int_data_cls._fields if self._int_data_cls is not None else ("",)
         for table_name, kind, leaves in (
             ("resolution", DataKind.INFO, self._resolution),
             ("bias", DataKind.INFO, self._bias),
@@ -2355,10 +2283,7 @@ class SimpleSensorArray(SensorArray[OptionsT, DataT]):
             ("cur_random_walk", DataKind.STATE, self._cur_random_walk),
             ("noise", DataKind.INFO, self._noise),
         ):
-            for field_name, leaf in zip(names, leaves):
-                if leaf is not None:
-                    item_name = f"{table_name}.{field_name}" if field_name else table_name
-                    yield ArrayItem(item_name, kind, leaf, envs_axis=0)
+            yield from self._iter_field_items(table_name, kind, leaves, self._int_data_cls)
         for flag_name in ("has_any_resolution", "has_any_bias", "has_any_random_walk", "has_any_noise"):
             yield ScalarItem(flag_name, DataKind.INFO, self, flag_name)
 
@@ -2367,7 +2292,7 @@ class SimpleSensorArray(SensorArray[OptionsT, DataT]):
         envs_mask = indices_to_mask(envs_idx)
         for leaf in self._cur_random_walk:
             if leaf is not None:
-                leaf[envs_mask] = 0.0
+                assign_indexed_tensor(leaf, envs_mask, value=0.0)
         if gs.use_zerocopy and gs.backend == gs.metal:
             torch.mps.synchronize()
 
