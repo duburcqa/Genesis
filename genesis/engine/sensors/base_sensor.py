@@ -2186,11 +2186,6 @@ class LinkPoseSensorMixin(LinkAttachedSensorMixin, BuildableMixin):
     """Handle of a link-attached sensor exposing pose-offset setters."""
 
     @gs.assert_built
-    @property
-    def data(self) -> Iterator[DataItem | ConfigItem]:
-        yield from super().data
-        yield from iter_data(self, "attachment_info")
-
     def set_pos_offset(self, pos_offset: LaxFArrayType, envs_idx: IndexType | None = None) -> None:
         self._array.set_pos_offset(pos_offset, self._idx_local, envs_idx)
 
