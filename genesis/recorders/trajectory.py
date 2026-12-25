@@ -332,7 +332,7 @@ def _write_scalars(scalars: list[ScalarItem], scalars_fields: list[FrameField], 
 
     A frame is laid out once, so a scalar whose type changed since raises.
     """
-    for item, field in zip(scalars, scalars_fields):
+    for item, field in zip(scalars, scalars_fields, strict=True):
         buffer[field.offset : field.offset + field.nbytes] = _scalar_bytes(item, field)
 
 
@@ -583,7 +583,8 @@ class _InfoRecorder:
         }
         scalars = [item for item in all_items if isinstance(item, ScalarItem) and item.kind in INFO_KINDS]
         self._scalar_entries = [
-            (len(array_fields) + i, item, field) for i, (item, field) in enumerate(zip(scalars, scalar_fields))
+            (len(array_fields) + i, item, field)
+            for i, (item, field) in enumerate(zip(scalars, scalar_fields, strict=True))
         ]
         owners = sim.checkpoint_systems
         solver_names = {type(solver).__name__ for solver in sim.active_solvers}
@@ -614,7 +615,7 @@ class _InfoRecorder:
                 self._untracked_sources.append(InfoFieldSource(i_field, field, item, None, view, None))
         # Most model parameters report MODEL. Some, such as a geometry's local pose, report GEOMETRY instead.
         # Watch those arrays directly so an ordinary change of configuration does not trigger a scan of all fields.
-        self._solvers_sources = []
+        self._tracked_sources = []
         for name, sources in owner_sources.items():
             extra_arrays = [
                 source.item.array
@@ -622,7 +623,7 @@ class _InfoRecorder:
                 if source.tracker is not None and source.item.change not in (None, StateChange.MODEL)
             ]
             tracker = owners[name].changelog.track(StateChange.MODEL, *extra_arrays)
-            self._solvers_sources.append((tracker, sources))
+            self._tracked_sources.append((tracker, sources))
         self._compressor = zstandard.ZstdCompressor(level=ZSTD_LEVEL)
         self._state: np.ndarray | None = None
         self._n_patches = 0
@@ -634,7 +635,7 @@ class _InfoRecorder:
         if not self.size:
             return None
         if i_frame == 0:
-            for model_tracker, sources in self._solvers_sources:
+            for model_tracker, sources in self._tracked_sources:
                 model_tracker.pull()
                 for source in sources:
                     if source.tracker is not None:
@@ -645,10 +646,10 @@ class _InfoRecorder:
             for _, item, field in self._scalar_entries:
                 info[field.offset : field.offset + field.nbytes] = _scalar_bytes(item, field)
             return InfoUpdate(i_frame, info)
-        if not any(model_tracker.is_modified() for model_tracker, _ in self._solvers_sources):
+        if not any(model_tracker.is_modified() for model_tracker, _ in self._tracked_sources):
             return None
         dirty: list[tuple[InfoFieldSource, torch.Tensor | None]] = []
-        for model_tracker, sources in self._solvers_sources:
+        for model_tracker, sources in self._tracked_sources:
             model_record = model_tracker.pull()
             if model_record is None:
                 continue
@@ -656,8 +657,7 @@ class _InfoRecorder:
                 record = model_record if source.tracker is None else source.tracker.pull()
                 if record is not None:
                     dirty.append((source, record.envs if source.stored_envs_axis is not None else None))
-        for source in self._untracked_sources:
-            dirty.append((source, None))
+        dirty.extend((source, None) for source in self._untracked_sources)
 
         # Resolve all sparse env masks in one bulk host transfer rather than syncing per field via torch.nonzero
         masks = [envs for _, envs in dirty if envs is not None]

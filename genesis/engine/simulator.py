@@ -4,7 +4,6 @@ import weakref
 from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, NamedTuple
 
-import numpy as np
 import torch
 
 import genesis as gs
@@ -12,8 +11,14 @@ from genesis.engine.solvers.base_solver import BACKWARD_ERROR_CODE
 from genesis.grad.bridge import LaunchRecorder, Operation, ReplayRecord, RolloutGraph
 from genesis.options.solvers import IPCCouplerOptions, LegacyCouplerOptions, SAPCouplerOptions
 from genesis.repr_base import RBC
-from genesis.typing import IndexType
-from genesis.utils.data import ArrayItem, DataItem, DataKind, ScalarItem, check_data, iter_data
+from genesis.utils.data import (
+    ArrayItem,
+    DataItem,
+    DataKind,
+    ScalarItem,
+    check_data,
+    iter_data,
+)
 from genesis.utils.misc import (
     BatchedMixin,
     BuildableMixin,
@@ -23,7 +28,6 @@ from genesis.utils.misc import (
     qd_to_numpy,
     qd_to_torch,
     qd_zero_grad,
-    sanitize_index,
 )
 from genesis.utils.tools import StepTimer
 from genesis.utils.warnings import warn_once
@@ -51,11 +55,11 @@ from .states.solvers import ChangeLogCheckpoint, SimState, SimulatorCheckpoint, 
 if TYPE_CHECKING:
     from genesis.engine.entities.base_entity import Entity, EntityDescription
     from genesis.engine.entities.rigid_entity.rigid_link import KinematicLink
-    from genesis.engine.scene import Scene
+    from genesis.engine.scene import Scene, SceneDescription
     from genesis.engine.sensors.base_sensor import Sensor
-    from genesis.options.scene import SceneOptions
     from genesis.options.sensors.options import SensorOptions
     from genesis.options.surfaces import Surface
+    from genesis.recorders.recorder_manager import RecorderManager
 
 
 def restore_checkpoints(solvers_checkpoints: Iterable[tuple["Solver", SystemCheckpoint]]) -> None:
@@ -75,17 +79,19 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
     ----------
     scene : gs.Scene
         The scene object that the simulator is associated with.
-    options : SceneOptions
-        Every option the scene was created with. The simulator keeps the one that configures itself and hands each
-        solver, the coupler and the visualizer the one that configures it. All of them stay reachable as
-        ``sim.scene.options``.
+    desc : SceneDescription
+        The options that configure each system and the descriptions of the entities and sensors as they are added.
+    recorder_manager : RecorderManager
+        The scene's recorders, shared with the sensors.
     """
 
-    def __init__(self, scene: "Scene", options: "SceneOptions"):
+    def __init__(self, scene: "Scene", desc: "SceneDescription", recorder_manager: "RecorderManager"):
         self._scene = scene
+        self._desc = desc
         self._step_timer = StepTimer()
 
         # options
+        options = desc.options
         self.options = options.sim
 
         self._dt: float = self.options.dt
@@ -169,7 +175,7 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
         self._entities: list["Entity"] = gs.List()
 
         # sensors
-        self._sensor_manager = SensorManager(self)
+        self._sensor_manager = SensorManager(self, recorder_manager)
 
         # The visual data of the scene, to which the components of the scene add their scoped context as they build
         self._render_context = RenderContext(options.vis.debug)
@@ -200,12 +206,12 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
             assert solver is not None
             entity = solver.add_entity(self.n_entities, surface, spec, desc)
         self._entities.append(entity)
-        self.scene._desc.entities.append(entity.desc)
+        self._desc.entities.append(entity.desc)
         return entity
 
     def add_sensor(self, sensor_options: "SensorOptions", anchor: "Entity | KinematicLink | None") -> "Sensor":
         sensor = self._sensor_manager.create_sensor(sensor_options, anchor)
-        self.scene._desc.sensors.append(sensor.desc)
+        self._desc.sensors.append(sensor.desc)
         return sensor
 
     def read_sensors(
@@ -460,14 +466,14 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
                     solver,
                     lambda solver: solver.changelog.is_modified(),
                 )
-        # The inputs a step held are part of the state until the next step reads them (see 'ChangeLog.mark_stale')
+        # The inputs a step held are part of the state until the next step reads them (see 'ChangeLog.mark_state_stale')
         if DataKind.STATE in kinds:
             for solver in self._active_solvers:
                 yield ScalarItem(
                     f"Simulator.{type(solver).__name__}.is_input_stale",
                     DataKind.STATE,
                     solver,
-                    lambda solver: solver.changelog.is_stale(StateChange.INPUT),
+                    lambda solver: solver.changelog.has_stale_state(StateChange.INPUT),
                 )
 
     def __getstate__(self) -> SimulatorCheckpoint:
@@ -478,7 +484,7 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
             log.refresh_states(policy=REFRESH_POLICY.INVALIDATION)
             logs[type(solver).__name__] = ChangeLogCheckpoint(
                 is_modified=log.is_modified(),
-                is_input_stale=log.is_stale(StateChange.INPUT),
+                is_input_stale=log.has_stale_state(StateChange.INPUT),
             )
         return SimulatorCheckpoint(
             steps=self._steps.clone(),
@@ -525,7 +531,7 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
                 saved.is_modified, invalidations_applied=DataKind.DERIVED in state.systems[name].kinds
             )
             if saved.is_input_stale:
-                solver.changelog.mark_stale(StateChange.INPUT)
+                solver.changelog.mark_state_stale(StateChange.INPUT)
         # Flush the zero-copy writes of fill_data on Metal.
         if gs.use_zerocopy.is_supported and gs.backend == gs.metal:
             torch.mps.synchronize()
@@ -576,7 +582,7 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
                         self.rigid_solver.changelog.refresh_states()
                         self.rigid_solver.substep()
                         self._cur_substep_global += 1
-                self.rigid_solver.changelog.mark_stale(StateChange.INPUT)
+                self.rigid_solver.changelog.mark_state_stale(StateChange.INPUT)
             elif self._rollout_graph.is_recording:
                 self._rollout_graph.record_step(StepOperation(self))
             else:
@@ -600,7 +606,7 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
                 self._cur_substep_global += 1
         # The inputs held over the step, which the next write or read of them puts back first
         for solver in self._active_solvers:
-            solver.changelog.mark_stale(StateChange.INPUT)
+            solver.changelog.mark_state_stale(StateChange.INPUT)
 
     def _reverse(
         self, substep_start: int, steps_start: torch.Tensor, checkpoints: list[SystemCheckpoint], record: ReplayRecord
@@ -730,52 +736,6 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
     def rigid_only(self) -> bool:
         """Whether the rigid solver alone advances the physics, which lets a step skip the coupling."""
         return self._rigid_only
-
-    def sanitize_envs_idx(self, envs_idx: IndexType | None, *, boolean_mask: bool = False) -> torch.Tensor:
-        """Return the indices of the given parallel environments as a tensor, all of them if None.
-
-        A unit-step slice, an integer or a list of consecutive indices returns a view of the environment indices.
-        A kernel that accepts a boolean mask can keep it with 'boolean_mask=True' to avoid a device synchronization.
-        A scene without parallel environments takes no selection.
-        """
-        # FIXME: quadrants#1176 - a func cannot test an optional tensor for None, so the kernels sharing funcs over a
-        # selection of environments take the indices of all of them, where None would spare the n_envs=0 corner cases.
-        if envs_idx is None:
-            return self._envs_idx
-
-        if self.n_envs == 0:
-            gs.raise_exception("`envs_idx` is not supported for non-parallelized scene.")
-
-        if (
-            isinstance(envs_idx, torch.Tensor)
-            and envs_idx.ndim == 1
-            and envs_idx.dtype in (torch.int32, torch.int64)
-            and envs_idx.device == gs.device
-        ):
-            # Gathering the environment numbers wraps negative indices and produces contiguous indices in one launch
-            return self._envs_idx[envs_idx]
-        if isinstance(envs_idx, (slice, range)) and (envs_idx.step is None or envs_idx.step > 0):
-            # A stepped slice creates a strided Torch view, but Quadrants kernels require contiguous indices
-            return self._envs_idx[envs_idx].contiguous()
-        if isinstance(envs_idx, (int, np.integer)):
-            if not -self.n_envs <= envs_idx < self.n_envs:
-                gs.raise_exception(f"`envs_idx` out of range: {envs_idx} not in [{-self.n_envs}, {self.n_envs}).")
-            if envs_idx < 0:
-                envs_idx = envs_idx + self.n_envs
-            return self._envs_idx[envs_idx : envs_idx + 1]
-        if isinstance(envs_idx, (list, tuple)) and envs_idx and not isinstance(envs_idx[0], bool):
-            # A contiguous run of indices given on the host, such as the environments a renderer draws, takes the view
-            # of a slice rather than a copy of the indices on the device. A list of booleans is a mask.
-            start, n_envs = envs_idx[0], len(envs_idx)
-            if (
-                isinstance(start, (int, np.integer))
-                and 0 <= start
-                and start + n_envs <= self.n_envs
-                and list(envs_idx) == list(range(start, start + n_envs))
-            ):
-                return self._envs_idx if n_envs == self.n_envs else self._envs_idx[start : start + n_envs]
-
-        return sanitize_index(envs_idx, -1, self.n_envs, 0, "envs_idx", boolean_mask=boolean_mask)
 
     @property
     def render_context(self) -> RenderContext:
