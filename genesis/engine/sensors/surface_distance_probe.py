@@ -178,7 +178,7 @@ def _func_surface_distance_probe_bvh(
         surface_state.ground_truth_timeline.shape[2],
         axes=qd.static(eoa(surface_state.ground_truth_timeline)),
     ):
-        i_slot = counters.tl_idx[None]
+        i_slot = counters.timeline_slot_idx[None]
         rng_step = counters.rng_step[i_b]
         i_s = probes_info.probes_sensor_idx[i_p]
         i_l_sensor = attachment_info.links_idx[i_s]
@@ -260,8 +260,8 @@ def _kernel_surface_distance_probe_bvh(
 @qd.kernel(graph=True)
 def _kernel_surface_distance_step_graph(
     rng_seed: int,
-    tl_depth: int,
-    ret_depth: int,
+    timeline_depth: int,
+    return_depth: int,
     surface_state: SurfaceDistanceState,
     pipe_state: ScalarFieldPipelineState,
     imp_data: ScalarImperfectionData,
@@ -283,7 +283,7 @@ def _kernel_surface_distance_step_graph(
     has_jitter: qd.template(),
 ):
     """Run the full SurfaceDistanceProbe step (BVH query, imperfections, rings, delay) as one compute graph."""
-    func_advance_step_counters(counters, tl_depth, ret_depth, has_ret_ring=has_ret_ring)
+    func_advance_step_counters(counters, timeline_depth, return_depth, has_ret_ring=has_ret_ring)
     _func_surface_distance_probe_bvh(
         rng_seed,
         surface_state,

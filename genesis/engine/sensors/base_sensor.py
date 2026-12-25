@@ -382,7 +382,7 @@ def _kernel_apply_hardware_imperfections(
 
 @qd.kernel(fastcache=True)
 def _kernel_apply_delay(
-    cur_idx: int,
+    i_slot_return: int,
     rng_seed: int,
     rng_step: qd.Tensor,
     ring: qd.types.ndarray(ndim=4),
@@ -410,11 +410,11 @@ def _kernel_apply_delay(
             u1 = qd_hash01(rng_seed, rng_step[i_b], i_b, (i_s << 3) | 2)
             jit = jitter_ts[i_b, i_s] if qd.static(delays_env_first) else jitter_ts[i_s, i_b]
             delay = int(gs.qd_float(delay) + u0 * jit + u1)
-        i_slot = (cur_idx - delay) % depth
-        if i_slot < 0:
-            i_slot = i_slot + depth
+        i_slot_delayed = (i_slot_return - delay) % depth
+        if i_slot_delayed < 0:
+            i_slot_delayed = i_slot_delayed + depth
         for i_c in range(n_comp):
-            out[i_0, i_1, i_c] = ring[i_slot, i_0, i_1, i_c]
+            out[i_0, i_1, i_c] = ring[i_slot_delayed, i_0, i_1, i_c]
 
 
 @qd.kernel(fastcache=True)
@@ -506,8 +506,8 @@ class SensorStepCounters(Data, kind=DataKind.STATE):
     """
 
     rng_step: qd.Tensor = field(int, shape=(ENVS,))
-    tl_idx: qd.Tensor = field(int, shape=())
-    ret_idx: qd.Tensor = field(int, shape=())
+    timeline_slot_idx: qd.Tensor = field(int, shape=())
+    return_slot_idx: qd.Tensor = field(int, shape=())
 
 
 class SensorDelayInfo(Data, kind=DataKind.INFO):
@@ -584,8 +584,8 @@ def _kernel_set_step_counters(
         if advance_rng:
             counters.rng_step[i_b] = counters.rng_step[i_b] + 1
         if i_b == 0:
-            counters.tl_idx[None] = i_slot_timeline
-            counters.ret_idx[None] = i_slot_return
+            counters.timeline_slot_idx[None] = i_slot_timeline
+            counters.return_slot_idx[None] = i_slot_return
 
 
 @qd.func
@@ -599,9 +599,9 @@ def func_advance_step_counters(
     for i_b in range(counters.rng_step.shape[0]):
         counters.rng_step[i_b] = counters.rng_step[i_b] + 1
         if i_b == 0:
-            counters.tl_idx[None] = (counters.tl_idx[None] + 1) % timeline_depth
+            counters.timeline_slot_idx[None] = (counters.timeline_slot_idx[None] + 1) % timeline_depth
             if qd.static(has_ret_ring):
-                counters.ret_idx[None] = (counters.ret_idx[None] + 1) % return_depth
+                counters.return_slot_idx[None] = (counters.return_slot_idx[None] + 1) % return_depth
 
 
 @qd.func
@@ -665,8 +665,8 @@ def func_apply_field_imperfections(
 def func_sample_delay_slot(
     i_s: int,
     i_b: int,
-    ret_idx: int,
-    ret_depth: int,
+    i_slot_return: int,
+    return_depth: int,
     rng_seed: int,
     rng_step: int,
     delay_info: SensorDelayInfo,
@@ -678,10 +678,10 @@ def func_sample_delay_slot(
         u0 = qd_hash01(rng_seed, rng_step, i_b, (i_s << 3) | 1)
         u1 = qd_hash01(rng_seed, rng_step, i_b, (i_s << 3) | 2)
         delay = int(gs.qd_float(delay) + u0 * delay_info.jitter_ts[i_s, i_b] + u1)
-    i_slot = (ret_idx - delay) % ret_depth
-    if i_slot < 0:
-        i_slot = i_slot + ret_depth
-    return i_slot
+    i_slot_delayed = (i_slot_return - delay) % return_depth
+    if i_slot_delayed < 0:
+        i_slot_delayed = i_slot_delayed + return_depth
+    return i_slot_delayed
 
 
 @qd.func
@@ -709,15 +709,15 @@ def func_finalize_float_field(
     """Fuse timeline sync, readout imperfections, return-ring push, and delay sampling in one pass."""
     for i_e, i_b in qd.ndrange(gt.shape[0], gt.shape[1], axes=qd.static(eoa(gt))):
         rng_step = counters.rng_step[i_b]
-        tl_idx = counters.tl_idx[None]
+        i_slot_timeline = counters.timeline_slot_idx[None]
         v_gt = gt[i_e, i_b]
         v_m = v_gt
         if qd.static(copy_from_gt):
-            gt_tl[tl_idx, i_e, i_b] = v_gt
-            m_tl[tl_idx, i_e, i_b] = v_gt
+            gt_tl[i_slot_timeline, i_e, i_b] = v_gt
+            m_tl[i_slot_timeline, i_e, i_b] = v_gt
         else:
-            v_gt = gt_tl[tl_idx, i_e, i_b]
-            v_m = m_tl[tl_idx, i_e, i_b]
+            v_gt = gt_tl[i_slot_timeline, i_e, i_b]
+            v_m = m_tl[i_slot_timeline, i_e, i_b]
             gt[i_e, i_b] = v_gt
         v_m = func_apply_field_imperfections(
             i_field,
@@ -735,18 +735,18 @@ def func_finalize_float_field(
         )
         pipe_state.intermediate[i_e, i_b] = v_m
         if qd.static(has_ret_ring):
-            ret_idx = counters.ret_idx[None]
-            ret_depth = pipe_state.m_ring.shape[0]
-            pipe_state.gt_ring[ret_idx, i_e, i_b] = v_gt
-            pipe_state.m_ring[ret_idx, i_e, i_b] = v_m
+            i_slot_return = counters.return_slot_idx[None]
+            return_depth = pipe_state.m_ring.shape[0]
+            pipe_state.gt_ring[i_slot_return, i_e, i_b] = v_gt
+            pipe_state.m_ring[i_slot_return, i_e, i_b] = v_m
             if qd.static(has_delay or has_jitter):
                 i_s = i_e
                 if qd.static(not is_uniform):
                     i_s = pipe_state.elem_sensor_idx[i_e]
-                i_slot = func_sample_delay_slot(
-                    i_s, i_b, ret_idx, ret_depth, rng_seed, rng_step, delay_info, has_jitter=has_jitter
+                i_slot_delayed = func_sample_delay_slot(
+                    i_s, i_b, i_slot_return, return_depth, rng_seed, rng_step, delay_info, has_jitter=has_jitter
                 )
-                pipe_state.output[i_e, i_b] = pipe_state.m_ring[i_slot, i_e, i_b]
+                pipe_state.output[i_e, i_b] = pipe_state.m_ring[i_slot_delayed, i_e, i_b]
             else:
                 pipe_state.output[i_e, i_b] = v_m
 
@@ -1136,7 +1136,7 @@ class SensorArray(CheckpointMixin, TrackableMixin, BuildableMixin, BatchedMixin,
             return
 
         assert self._ret_cursor is not None
-        cur_idx = self._ret_cursor.idx
+        return_slot_idx = self._ret_cursor.idx
         is_env_first = gs.backend == gs.cpu
         use_cached = return_ring is self._measured_return_timeline and return_cache is self._return_cache
         if gs.use_zerocopy and gs.backend == gs.metal:
@@ -1162,7 +1162,7 @@ class SensorArray(CheckpointMixin, TrackableMixin, BuildableMixin, BatchedMixin,
                 out_v = _view_3d_contiguous(out_buf, is_env_first)
                 is_view_aliased = out_v.data_ptr() == out_buf.data_ptr()
             _kernel_apply_delay(
-                cur_idx,
+                return_slot_idx,
                 self._rng_seed,
                 self._step_counters.rng_step,
                 ring_v,

@@ -498,7 +498,7 @@ def _func_contact_depth_probe(
     for i_p, i_b in qd.ndrange(
         probes_info.positions.shape[0], B, axes=qd.static(eoa(depth_state.ground_truth_timeline))
     ):
-        i_slot = counters.tl_idx[None]
+        i_slot = counters.timeline_slot_idx[None]
         rng_step = counters.rng_step[i_b]
         i_s = probes_info.probes_sensor_idx[i_p]
         probe_radius = probes_info.radii[i_p]
@@ -569,8 +569,8 @@ def _kernel_contact_depth_probe(
 @qd.kernel(graph=True, fastcache=True)
 def _kernel_contact_depth_step_graph(
     rng_seed: int,
-    tl_depth: int,
-    ret_depth: int,
+    timeline_depth: int,
+    return_depth: int,
     depth_state: ContactDepthState,
     prefilter_scratch: ContactPrefilterScratch,
     pipe_state: ScalarFieldPipelineState,
@@ -595,7 +595,7 @@ def _kernel_contact_depth_step_graph(
     has_jitter: qd.template(),
 ):
     """Run the full SDF ContactDepthProbe step (prefilter, SDF query, imperfections, rings, delay) as one graph."""
-    func_advance_step_counters(counters, tl_depth, ret_depth, has_ret_ring=has_ret_ring)
+    func_advance_step_counters(counters, timeline_depth, return_depth, has_ret_ring=has_ret_ring)
     _func_contact_depth_probe(
         rng_seed,
         depth_state,
@@ -668,7 +668,7 @@ def _func_contact_depth_probe_bvh(
     for i_p, i_b in qd.ndrange(
         probes_info.positions.shape[0], B, axes=qd.static(eoa(depth_state.ground_truth_timeline))
     ):
-        i_slot = counters.tl_idx[None]
+        i_slot = counters.timeline_slot_idx[None]
         rng_step = counters.rng_step[i_b]
         i_s = probes_info.probes_sensor_idx[i_p]
         probe_radius = probes_info.radii[i_p]
@@ -733,8 +733,8 @@ def _kernel_contact_depth_probe_bvh(
 @qd.kernel(graph=True)
 def _kernel_contact_depth_bvh_step_graph(
     rng_seed: int,
-    tl_depth: int,
-    ret_depth: int,
+    timeline_depth: int,
+    return_depth: int,
     depth_state: ContactDepthState,
     prefilter_scratch: ContactPrefilterScratch,
     pipe_state: ScalarFieldPipelineState,
@@ -758,7 +758,7 @@ def _kernel_contact_depth_bvh_step_graph(
     has_jitter: qd.template(),
 ):
     """Run the full BVH ContactDepthProbe step (prefilter, BVH query, imperfections, rings, delay) as one graph."""
-    func_advance_step_counters(counters, tl_depth, ret_depth, has_ret_ring=has_ret_ring)
+    func_advance_step_counters(counters, timeline_depth, return_depth, has_ret_ring=has_ret_ring)
     _func_contact_depth_probe_bvh(
         rng_seed,
         depth_state,
