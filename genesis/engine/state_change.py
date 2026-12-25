@@ -478,12 +478,7 @@ class _Invalidation:
         """Record that a write or a refresh updated this array in the given environments."""
         # Leave the caller's indices untouched and avoid synchronizing to check whether any environments remain.
         pending_mask = None
-        if (
-            was_stale
-            and envs_idx is not None
-            and _refresh_depth == 0
-            and not any(envs_idx is envs_all for envs_all in log._envs_idx_all)
-        ):
+        if was_stale and envs_idx is not None and _refresh_depth == 0 and envs_idx is not log._envs_idx_all:
             masks = self.get_stale_masks(log)
             # Reusing the same indices covers the pending edits without building a device mask.
             if masks is None or not all(_is_same_envs_idx(mask, envs_idx) for mask in masks):
@@ -705,9 +700,9 @@ class ChangeLog:
     ----------
     n_envs : int
         Number of parallel environments, or one for an unbatched scene.
-    envs_idx : Iterable[torch.Tensor], optional
-        Index tensors known to select every environment. The log recognizes them by identity without reading the device.
-        Defaults to ().
+    envs_idx : torch.Tensor | None, optional
+        The owner's indices of all environments. Recognizing this tensor by identity avoids a device read.
+        Defaults to None.
     run_refresh : Callable[[Callable[[torch.Tensor | None], None], torch.Tensor | None], None] | None, optional
         Run a refresh on the selected environments, for example to record it as one operation in a differentiable
         rollout. Defaults to None to call the refresh directly.
@@ -722,7 +717,7 @@ class ChangeLog:
         self,
         n_envs: int,
         *,
-        envs_idx: Iterable[torch.Tensor] = (),
+        envs_idx: torch.Tensor | None = None,
         run_refresh: Callable[[Callable[[torch.Tensor | None], None], torch.Tensor | None], None] | None = None,
         on_model_change: Callable[[], None] | None = None,
         items_args: tuple[str, ...] = (),
@@ -759,7 +754,7 @@ class ChangeLog:
         self._commit_production: _Production | None = None
         self._commit_productions: dict[tuple[int, ...], _Production] = {}
         self._commit_mark = _LogMark()
-        self._envs_idx_all = tuple(envs_idx)
+        self._envs_idx_all = envs_idx
         self._derived_refreshes: list[_DerivedRefresh] = []
         self._state_refreshes: list[_StateRefresh] = []
         self._n_state_refreshes_marked = 0
@@ -1327,7 +1322,7 @@ class ChangeLog:
     ) -> None:
         """Record the dependencies of a write to derived arrays, keeping skipped environments pending."""
         # A refresh covers every stale environment. A full write also replaces every previous computation.
-        if envs_idx is None or _refresh_depth > 0 or any(envs_idx is envs_all for envs_all in self._envs_idx_all):
+        if envs_idx is None or _refresh_depth > 0 or envs_idx is self._envs_idx_all:
             production = _Production(sources)
             for log, entries in logs_entries.items():
                 for entry in entries:
@@ -1412,7 +1407,7 @@ class ChangeLog:
         array without environments being written whole.
         """
         # A step launches its kernels over every environment, which this plain loop serves at no extra cost
-        if envs_idx is None or any(envs_idx is envs_all for envs_all in self._envs_idx_all):
+        if envs_idx is None or envs_idx is self._envs_idx_all:
             for entry in entries:
                 meta = self._entries_meta[entry]
                 meta.production = None
@@ -1583,7 +1578,7 @@ class ChangeLog:
         clock = self._clock
         # Kernels receive the full index tensor even in an unbatched scene. Only the canonical index tensor stands
         # for None. A permutation of all environments must stay paired with the corresponding rows of items.
-        if envs_idx is not None and any(envs_idx is envs_all for envs_all in self._envs_idx_all):
+        if envs_idx is self._envs_idx_all:
             envs_idx = None
         for change in changes:
             self._versions[change] = clock

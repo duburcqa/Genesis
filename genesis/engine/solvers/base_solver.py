@@ -26,6 +26,7 @@ from genesis.engine.state_change import (
 from genesis.engine.states import SystemCheckpoint
 from genesis.grad.bridge import RolloutGraph, no_grad
 from genesis.repr_base import RBC
+from genesis.typing import IndexType
 from genesis.utils.cache import OwnedCache
 from genesis.utils.data import (
     CHECKPOINT_KINDS,
@@ -442,7 +443,7 @@ class CheckpointMixin:
         checkpoint: SystemCheckpoint,
         *,
         boundary_only: bool = False,
-        envs_idx: int | Sequence[int] | np.ndarray | torch.Tensor | None = None,
+        envs_idx: IndexType | None = None,
     ) -> list[DataItem]:
         """Write back the arrays of a checkpoint 'save_checkpoint' returned, rejecting a record read from another build.
 
@@ -521,9 +522,7 @@ class CheckpointMixin:
         """Return the state the component holds between two steps, for 'set_state' to restore."""
         return self.save_checkpoint(boundary_only=True)
 
-    def set_state(
-        self, state: SystemCheckpoint, envs_idx: int | Sequence[int] | np.ndarray | torch.Tensor | None = None
-    ) -> None:
+    def set_state(self, state: SystemCheckpoint, envs_idx: IndexType | None = None) -> None:
         """
         Write back the state 'get_state' returned, for the given environments, all of them if None.
 
@@ -577,9 +576,8 @@ class GravityMixin(BuildableMixin):
         """
         if self._gravity is None:
             gs.raise_exception(f"{type(self).__name__} holds no entity for a gravity to act on.")
-        # Indices are not checked on purpose: deciding to raise means reading a comparison back from the device, which
-        # syncs, and this may run every step.
         if gs.use_zerocopy:
+            self._check_envs_idx(envs_idx)
             envs_mask = indices_to_mask(envs_idx)
             gravity_t = qd_to_torch(self._gravity, transpose=True, copy=False)
             assign_indexed_tensor(gravity_t, envs_mask, gravity)
@@ -587,7 +585,7 @@ class GravityMixin(BuildableMixin):
                 torch.mps.synchronize()
             return
 
-        envs_idx = self._sim.sanitize_envs_idx(envs_idx)
+        envs_idx = self.sanitize_envs_idx(envs_idx)
         gravity = broadcast_tensor(gravity, gs.tc_float, (len(envs_idx), 3), ("envs_idx", ""))
         kernel_set_gravity(gravity.contiguous(), envs_idx, self._gravity)
 
@@ -607,6 +605,7 @@ class GravityMixin(BuildableMixin):
         """
         if self._gravity is None:
             gs.raise_exception(f"{type(self).__name__} holds no entity for a gravity to act on.")
+        self._check_envs_idx(envs_idx)
         gravity = qd_to_torch(self._gravity, envs_idx, transpose=True, copy=copy)
         return gravity[0] if self.n_envs == 0 else gravity
 
@@ -649,7 +648,7 @@ class Solver(TrackableMixin, BuildableMixin, BatchedMixin, ErrnoMixin, Checkpoin
         checkpoint: SystemCheckpoint,
         *,
         boundary_only: bool = False,
-        envs_idx: int | Sequence[int] | np.ndarray | torch.Tensor | None = None,
+        envs_idx: IndexType | None = None,
     ) -> list[DataItem]:
         # The restore is recorded once in the environments it reaches, the derived arrays restored with the state being
         # fresh (see 'ChangeLog.add'). The copies it launches for the arrays without a zero-copy view write them whole.
@@ -697,7 +696,7 @@ class Solver(TrackableMixin, BuildableMixin, BatchedMixin, ErrnoMixin, Checkpoin
         is_overwrite = tensor is not None and not accumulate
         # Sanitize the environments once. The change log recognizes the full index tensor by identity so an
         # explicit permutation of every environment stays paired with its rows of item indices.
-        envs_idx_ = self._sim.sanitize_envs_idx(envs_idx) if is_batched else self._envs_idx[:0]
+        envs_idx_ = self.sanitize_envs_idx(envs_idx) if is_batched else self._envs_idx[:0]
         n_rows = len(envs_idx_)
 
         is_per_env = is_batched and batched_idx and np.ndim(inputs_idx) == 2
@@ -763,10 +762,9 @@ class Solver(TrackableMixin, BuildableMixin, BatchedMixin, ErrnoMixin, Checkpoin
             else:
                 refresh(envs_idx)
 
-        envs_idx_all = (self._envs_idx, self._sim.sanitize_envs_idx(None))
         self.changelog = ChangeLog(
             self.n_envs_,
-            envs_idx=envs_idx_all,
+            envs_idx=self._envs_idx,
             run_refresh=run_refresh,
             on_model_change=self._rollout_graph.invalidate if self.requires_grad else None,
             items_args=self.items_args,
@@ -905,10 +903,10 @@ class Solver(TrackableMixin, BuildableMixin, BatchedMixin, ErrnoMixin, Checkpoin
         self,
         data: qd.Tensor | qd.Field | qd.Ndarray,
         values: float | Sequence | np.ndarray | torch.Tensor,
-        idx: int | Sequence | np.ndarray | torch.Tensor | None,
+        idx: IndexType | None,
         n_items: int,
         idx_name: str,
-        envs_idx: int | Sequence[int] | np.ndarray | torch.Tensor | None = None,
+        envs_idx: IndexType | None = None,
         *,
         element_shape: tuple[int, ...] = (),
         dtype: torch.dtype | None = None,
@@ -924,10 +922,7 @@ class Solver(TrackableMixin, BuildableMixin, BatchedMixin, ErrnoMixin, Checkpoin
         """
         n_envs = self.n_envs
         if gs.use_zerocopy:
-            if n_envs == 0 and envs_idx is not None:
-                gs.raise_exception("`envs_idx` is not supported for non-parallelized scene.")
-            if isinstance(envs_idx, (int, np.integer)) and not -n_envs <= envs_idx < n_envs:
-                gs.raise_exception(f"`envs_idx` out of range: {envs_idx} not in [{-n_envs}, {n_envs}).")
+            self._check_envs_idx(envs_idx)
             view = qd_to_torch(data, transpose=is_batched, copy=False)
             if not is_batched:
                 mask = indices_to_mask(idx)
@@ -975,9 +970,7 @@ class Solver(TrackableMixin, BuildableMixin, BatchedMixin, ErrnoMixin, Checkpoin
         return super().get_state()
 
     @mutates
-    def set_state(
-        self, state: SystemCheckpoint, envs_idx: int | Sequence[int] | np.ndarray | torch.Tensor | None = None
-    ) -> None:
+    def set_state(self, state: SystemCheckpoint, envs_idx: IndexType | None = None) -> None:
         """Write back the state 'get_state' returned, notifying the subscribers (see 'CheckpointMixin.set_state')."""
         # Expire old commands before copying saved ones. A partial write of warm starts also needs to resolve
         # pending edits to individual items in the other environments.

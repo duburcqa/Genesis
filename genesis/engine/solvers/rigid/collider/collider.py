@@ -1202,7 +1202,7 @@ class Collider:
                 self._solver.rigid_config,
             )
             return
-        envs_idx = self._solver.sim.sanitize_envs_idx(envs_idx)
+        envs_idx = self._solver.sanitize_envs_idx(envs_idx)
         kernel_collider_reset(envs_idx, self.collider_state, self._solver.rigid_config)
 
     # What it writes is no result, until the next detection or step computes it anew
@@ -1219,7 +1219,7 @@ class Collider:
         """
         # A kernel wipes the live contacts alone, while views over the contact buffers would wipe every slot of them
         if not isinstance(envs_idx, torch.Tensor):
-            envs_idx = self._solver.sim.sanitize_envs_idx(envs_idx)
+            envs_idx = self._solver.sanitize_envs_idx(envs_idx)
         if isinstance(envs_idx, torch.Tensor) and envs_idx.dtype == torch.bool:
             fn = kernel_masked_collider_clear
         else:
@@ -1272,7 +1272,7 @@ class Collider:
                     is_all_covered = self._solver.changelog.is_stale_mask_covered(
                         self.collider_state.n_contacts, envs_idx
                     )
-                envs_idx_ = self._solver.sim.sanitize_envs_idx(envs_idx, boolean_mask=True)
+                envs_idx_ = self._solver.sanitize_envs_idx(envs_idx, boolean_mask=True)
                 if envs_idx_.dtype == torch.bool:
                     envs_mask = envs_idx_
                 else:
@@ -1345,7 +1345,7 @@ class Collider:
         alone are None after a change of the velocities or a detection, until the next step.
         """
         is_partial = envs_idx is not None
-        envs_idx_ = self._solver.sim.sanitize_envs_idx(envs_idx)
+        envs_idx_ = self._solver.sanitize_envs_idx(envs_idx)
         if force_update and len(envs_idx_) > 0:
             self._solver._detect_collision(envs_idx)
         self._invalidate_detected_contacts()
