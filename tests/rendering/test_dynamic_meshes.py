@@ -587,3 +587,55 @@ def test_set_vverts_sphere_to_box(renderer, show_viewer):
     # Writing vertices takes the batched variant, which these DynamicVertices leave out
     with pytest.raises(gs.GenesisException, match="is_batched=True"):
         deformable.set_vverts(cube_verts)
+
+
+@pytest.mark.required
+@pytest.mark.parametrize("renderer_type", [RENDERER_TYPE.RASTERIZER])
+def test_emitter_surface_growth(renderer, show_viewer):
+    scene = gs.Scene(
+        sph_options=gs.options.SPHOptions(
+            particle_size=0.04,
+        ),
+        renderer=renderer,
+        show_viewer=show_viewer,
+        show_FPS=False,
+    )
+    liquid = scene.add_entity(
+        morph=gs.morphs.Box(
+            size=(0.25, 0.25, 0.4),
+            pos=(0.0, 0.0, 0.2),
+        ),
+        material=gs.materials.SPH.Liquid(),
+        surface=gs.surfaces.Default(
+            color=(0.2, 0.6, 1.0, 1.0),
+        ),
+    )
+    emitter = scene.add_emitter(
+        max_particles=liquid.n_particles,
+        spec=gs.entities.SPH(
+            material=gs.materials.SPH.Liquid(),
+            surface=gs.surfaces.Default(
+                color=(0.2, 0.6, 1.0, 1.0),
+            ),
+        ),
+    )
+    camera = scene.add_camera(
+        res=(320, 320),
+        pos=(1.5, 0.0, 0.2),
+        lookat=(0.0, 0.0, 0.2),
+        fov=30,
+        GUI=show_viewer,
+    )
+    scene.build()
+
+    # The emitted liquid takes the place of the other one, growing from an empty surface until both look the same
+    rgb_ref, *_ = camera.render()
+    particles_pos = liquid.get_particles_pos()
+    liquid.set_particles_active(actives=False)
+    camera.render()
+    for n_particles in (1, liquid.n_particles):
+        particles_idx_local = slice(n_particles)
+        emitter.entity.set_particles_active(actives=True, particles_idx_local=particles_idx_local)
+        emitter.entity.set_particles_pos(particles_pos[particles_idx_local], particles_idx_local=particles_idx_local)
+        rgb, *_ = camera.render()
+    assert_allclose(rgb, rgb_ref, atol=5.0)

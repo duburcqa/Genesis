@@ -199,8 +199,10 @@ def _reusable_dynamic_mesh_key(shape: Shape, shape_nodes: ShapeNodes | None) -> 
         if shape_nodes.is_marker or len(shape_nodes.nodes) != 1 or shape_nodes.nodes[0] is None:
             return None
         primitive = shape_nodes.nodes[0].mesh.primitives[0]
+        # A mesh without vertices holds no color to give to the vertices of the next one (see '_update_mesh')
         if (
-            primitive.vertex_mapping is not None
+            len(primitive.positions) == 0
+            or primitive.vertex_mapping is not None
             or primitive.indices is None
             or primitive.normals is None
             or primitive.inst_tints is not None
@@ -1078,6 +1080,12 @@ class RasterizerContext(BuildableMixin):
         node.mesh._bounds = None
         self.jit.update_buffer(node.mesh.primitives, "pos", (positions,))
         self.jit.update_buffer(node.mesh.primitives, "element", (indices,))
+        if primitive.color_0 is not None:
+            # A draw reads one color per vertex, so the buffer must follow their number. A reusable mesh has a uniform
+            # color and no texture coordinates, so its static buffer holds the colors alone.
+            colors = np.tile(primitive.color_0[:1], (len(positions), 1))
+            primitive.color_0 = colors
+            self.jit.update_buffer(node.mesh.primitives, "vertex", (colors,))
         if primitive.normals is not None:
             if normals is None:
                 normals = primitive.compute_normals(positions)
